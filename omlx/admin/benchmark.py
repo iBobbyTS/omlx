@@ -1036,6 +1036,7 @@ async def _run_single_test(
     except Exception:
         pass
 
+    wall_start = time.time() if os.environ.get("OMLX_LOCAL_BENCH_PHASE_TIMES") == "1" else None
     start_time = time.perf_counter()
     first_token_time = None
     last_generated_token_time = None
@@ -1201,8 +1202,17 @@ async def _run_single_test(
         generation_duration_s=generation_duration_s,
         generation_measured=generation_measured,
     )
-    if ane_trace_config is not None:
+    if ane_trace_config is not None or wall_start is not None:
         metrics["ane_trace"] = ane_trace
+    if wall_start is not None:
+        metrics["local_phase_epoch"] = {
+            "start": wall_start,
+            "first_token": wall_start + first_token_time - start_time,
+            "last_token": wall_start + (last_generated_token_time or end_time) - start_time,
+        }
+        metrics["local_prefill_chunk_tokens"] = list(
+            getattr(last_output, "benchmark_prefill_chunks", [])
+        )
     return metrics
 
 
