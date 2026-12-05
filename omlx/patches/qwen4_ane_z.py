@@ -33,7 +33,7 @@ def configure_qwen4_ane_z(model) -> int:
     layer_limit = int(os.environ.get("OMLX_QWEN4_ANE_Z_LAYERS", "1"))
     tile = int(os.environ.get("OMLX_QWEN4_ANE_Z_TILE", "2048"))
     use_bank = os.environ.get("OMLX_QWEN4_ANE_BANK") == "1"
-    maximum = 12 if use_bank else 4
+    maximum = 24 if use_bank else 4
     if not 1 <= layer_limit <= maximum or tile < 32 or tile % 32:
         raise ValueError(f"Qwen4 ANE z needs 1–{maximum} layers and a positive 32-aligned tile")
     native = ane._ext
