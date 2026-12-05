@@ -2395,6 +2395,14 @@ class VLMBatchedEngine(BaseEngine):
             await loop.run_in_executor(
                 get_mlx_executor(), configure_qwen4_ane_z, self._vlm_model
             )
+        elif self.model_type in {"qwen4_moe", "qwen4_exp"} and os.environ.get(
+            "OMLX_QWEN4_ANE_SHARED"
+        ) == "1":
+            from ..patches.qwen4_ane_shared import configure_qwen4_ane_shared
+
+            await loop.run_in_executor(
+                get_mlx_executor(), configure_qwen4_ane_shared, self._vlm_model
+            )
         elif ane_on and ane_prefill_backend(self.model_type) == "qwen":
             ane_fraction = ane_prefill_fraction(
                 self._model_settings.qwen35_ane_prefill_fraction, self.model_type
