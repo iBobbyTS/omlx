@@ -996,8 +996,14 @@ def _qwen4_prefill(module, inputs, cache):
 
     length = inputs.shape[1]
     mixed_qkv = module.in_proj_qkv(inputs)
-    z = module.in_proj_z(inputs)
-    b, a = module._project_gates(inputs)
+    if getattr(module, "_omlx_ane_gdn_state", None) is not None:
+        from .qwen4_ane_z import project_qwen4_ane_z
+
+        b, a = module._project_gates(inputs)
+        z = project_qwen4_ane_z(module, inputs, mixed_qkv, b, a)
+    else:
+        z = module.in_proj_z(inputs)
+        b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
         conv_state = mx.zeros((1, 3, module.conv_dim), dtype=inputs.dtype)

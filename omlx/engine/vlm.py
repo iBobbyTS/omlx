@@ -33,6 +33,7 @@ import inspect
 import itertools
 import json
 import logging
+import os
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -2386,6 +2387,14 @@ class VLMBatchedEngine(BaseEngine):
         ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
         if ane_on and oqh:
             logger.warning("ANE prefill does not read oQh weights; it stays off")
+        elif self.model_type in {"qwen4_moe", "qwen4_exp"} and os.environ.get(
+            "OMLX_QWEN4_ANE_Z", "off"
+        ) != "off":
+            from ..patches.qwen4_ane_z import configure_qwen4_ane_z
+
+            await loop.run_in_executor(
+                get_mlx_executor(), configure_qwen4_ane_z, self._vlm_model
+            )
         elif ane_on and ane_prefill_backend(self.model_type) == "qwen":
             ane_fraction = ane_prefill_fraction(
                 self._model_settings.qwen35_ane_prefill_fraction, self.model_type
