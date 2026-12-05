@@ -1030,6 +1030,7 @@ async def _run_single_test(
     max_tokens: int,
     pp_len: int,
     ane_trace_config: dict[str, Any] | None = None,
+    expected_quality: dict[str, Any] | None = None,
 ) -> dict:
     """Run a single request benchmark test and return metrics."""
     if len(prompt) != pp_len:
@@ -1068,7 +1069,7 @@ async def _run_single_test(
             max_tokens=max_tokens,
             temperature=0.0,
             top_p=1.0,
-            ignore_eos=True,
+            ignore_eos=expected_quality is None,
             skip_cache_store=True,
             benchmark_trace=True,
             benchmark_ane_sequence_length=int(
@@ -1212,6 +1213,10 @@ async def _run_single_test(
     )
     if ane_trace_config is not None or wall_start is not None:
         metrics["ane_trace"] = ane_trace
+    if expected_quality is not None:
+        from .local_quality import score_retrieval
+
+        metrics["local_retrieval"] = score_retrieval(last_output.text, expected_quality)
     if wall_start is not None:
         metrics["local_phase_epoch"] = {
             "start": wall_start,
@@ -2296,12 +2301,23 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         tokenizer = engine.tokenizer
         prompts: dict[int, list[int]] = {}
         single_prompt_lengths = _single_prompt_lengths(request)
+        quality_seed = os.environ.get("OMLX_LOCAL_BENCH_RETRIEVAL_SEED")
+        quality_answers = {}
+        if quality_seed is not None and (chat is not None or request.batch_sizes or not request.align_prompt_to_ane):
+            raise ValueError("Local retrieval benchmark requires an aligned local single-request run")
         for pp_len in single_prompt_lengths:
             prompts[pp_len] = _generate_prompt(
                 tokenizer,
                 pp_len,
                 request.context_profile,
             )
+
+            if quality_seed is not None:
+                from .local_quality import retrieval_prompt
+
+                prompts[pp_len], quality_answers[pp_len] = retrieval_prompt(
+                    tokenizer, prompts[pp_len], quality_seed
+                )
 
         # Ensure pp1024 prompt exists for batch tests
         if request.batch_sizes and 1024 not in prompts:
@@ -2490,6 +2506,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                     max_tokens=request.generation_length,
                     pp_len=pp_len,
                     ane_trace_config=ane_trace_config,
+                    expected_quality=quality_answers.get(pp_len),
                 )
             )
             metrics["system_metrics"] = _sample_window(run, window_start)
