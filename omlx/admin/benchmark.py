@@ -6,6 +6,7 @@ real-time progress reporting via SSE events.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -772,7 +773,14 @@ def _generate_prompt(
     if target_tokens <= 0:
         raise ValueError("target_tokens must be positive")
 
-    unique_prefix = f"BENCH-{uuid.uuid4().hex} "
+    local_seed = os.environ.get("OMLX_LOCAL_BENCH_PROMPT_SEED")
+    if local_seed is None:
+        identifier = uuid.uuid4().hex
+    else:
+        identifier = hashlib.sha256(
+            f"{local_seed}:{context_profile}:{target_tokens}".encode()
+        ).hexdigest()[:32]
+    unique_prefix = f"BENCH-{identifier} "
     profile = BenchmarkContextProfile(context_profile)
     spec = BENCHMARK_CONTEXT_PROFILES[profile]
     corpus = _load_bench_corpus(profile)
@@ -1210,6 +1218,10 @@ async def _run_single_test(
             "first_token": wall_start + first_token_time - start_time,
             "last_token": wall_start + (last_generated_token_time or end_time) - start_time,
         }
+        metrics["local_prompt_sha256"] = hashlib.sha256(
+            json.dumps(prompt, separators=(",", ":")).encode()
+        ).hexdigest()
+        metrics["local_response_sha256"] = hashlib.sha256(last_output.text.encode()).hexdigest()
         metrics["local_prefill_chunk_tokens"] = list(
             getattr(last_output, "benchmark_prefill_chunks", [])
         )
