@@ -3,6 +3,8 @@
 
 import logging
 import os
+from contextlib import nullcontext
+from threading import Lock
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +23,7 @@ class ZProjection:
     layer_index: int
     overlap: bool
     calls: int = 0
+    bank_lock: Any = None
 
 
 def configure_qwen4_ane_z(model) -> int:
@@ -29,13 +32,17 @@ def configure_qwen4_ane_z(model) -> int:
         return 0
     layer_limit = int(os.environ.get("OMLX_QWEN4_ANE_Z_LAYERS", "1"))
     tile = int(os.environ.get("OMLX_QWEN4_ANE_Z_TILE", "2048"))
-    if not 1 <= layer_limit <= 4 or tile < 32 or tile % 32:
-        raise ValueError("Qwen4 ANE z needs 1–4 layers and a positive 32-aligned tile")
+    use_bank = os.environ.get("OMLX_QWEN4_ANE_BANK") == "1"
+    maximum = 12 if use_bank else 4
+    if not 1 <= layer_limit <= maximum or tile < 32 or tile % 32:
+        raise ValueError(f"Qwen4 ANE z needs 1–{maximum} layers and a positive 32-aligned tile")
     native = ane._ext
     if not ane.is_native_available() or not native.ane_available():
         logger.warning("Qwen4 ANE z native runtime is unavailable")
         return 0
 
+    bank = ane.ane_linear_bank_builder(tile) if use_bank else None
+    pending = []
     count = 0
     for index, layer in enumerate(model.language_model.model.layers):
         module = getattr(layer, "linear_attn", None)
@@ -53,18 +60,34 @@ def configure_qwen4_ane_z(model) -> int:
                 group_size=group, bits=bits, dtype=mx.float32,
             ))
             mx.eval(weight)
-            program = native.ane_compile_linear(weight, tile, 0)
+            if bank is not None:
+                bank.add(weight)
+                pending.append((module, index))
+            else:
+                program = native.ane_compile_linear(weight, tile, 0)
+                module._omlx_ane_gdn_state = ZProjection(program, tile, index, mode == "overlap")
         except RuntimeError:
             logger.warning("Qwen4 ANE z layer %d failed to compile", index, exc_info=True)
             continue
-        module._omlx_ane_gdn_state = ZProjection(program, tile, index, mode == "overlap")
         count += 1
         if count == layer_limit:
             break
+    if pending:
+        try:
+            programs = bank.compile(0, 0, len(pending))
+        except RuntimeError:
+            logger.warning("Qwen4 ANE z procedure bank failed to compile", exc_info=True)
+            count = 0
+        else:
+            lock = Lock()
+            for (module, index), program in zip(pending, programs, strict=True):
+                module._omlx_ane_gdn_state = ZProjection(
+                    program, tile, index, mode == "overlap", bank_lock=lock,
+                )
     model._omlx_ane_mlp_prefill_count = 0
     model._omlx_ane_gdn_prefill_count = count
     model._omlx_ane_resident_program_count = count
-    logger.info("Qwen4 ANE z compiled %d layers for tile %d (%s)", count, tile, mode)
+    logger.info("Qwen4 ANE z compiled %d layers for tile %d (%s, bank=%s)", count, tile, mode, use_bank)
     return count
 
 
@@ -78,8 +101,11 @@ def project_qwen4_ane_z(module, inputs, mixed_qkv, b, a):
     if state.overlap:
         mx.async_eval(mixed_qkv, b, a)
     try:
-        output = ane._ext.ane_planar(packed, state.model)
-        mx.eval(output)
+        # The bank's procedures can alias one pair of IOSurfaces. Hold the
+        # lock through the output copy, not just the ANE evaluate call.
+        with state.bank_lock if state.bank_lock is not None else nullcontext():
+            output = ane._ext.ane_planar(packed, state.model)
+            mx.eval(output)
     except RuntimeError:
         if not state.model.has_error():
             raise

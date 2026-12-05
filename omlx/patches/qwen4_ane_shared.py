@@ -3,6 +3,8 @@
 
 import logging
 import os
+from contextlib import nullcontext
+from threading import Lock
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
@@ -21,6 +23,7 @@ class SharedProjection:
     tile: int
     layer_index: int
     called: bool = False
+    bank_lock: Any = None
 
 
 def _install_shared_dispatch(cls):
@@ -44,8 +47,9 @@ def _install_shared_dispatch(cls):
         packed = mx.contiguous(inputs[0].astype(mx.float16).T)
         mx.eval(packed)
         try:
-            output = ane._ext.ane_planar(packed, state.model)
-            mx.eval(output)
+            with state.bank_lock if state.bank_lock is not None else nullcontext():
+                output = ane._ext.ane_planar(packed, state.model)
+                mx.eval(output)
         except RuntimeError:
             if not state.model.has_error():
                 raise
@@ -83,12 +87,16 @@ def _dequantize_shared(expert):
 def configure_qwen4_ane_shared(model):
     limit = int(os.environ.get("OMLX_QWEN4_ANE_SHARED_LAYERS", "1"))
     tile = int(os.environ.get("OMLX_QWEN4_ANE_SHARED_TILE", "4096"))
-    if not 1 <= limit <= 4 or tile < 32 or tile % 32:
-        raise ValueError("Qwen4 ANE shared expert needs 1–4 layers and a positive 32-aligned tile")
+    use_bank = os.environ.get("OMLX_QWEN4_ANE_BANK") == "1"
+    maximum = 12 if use_bank else 4
+    if not 1 <= limit <= maximum or tile < 32 or tile % 32:
+        raise ValueError(f"Qwen4 ANE shared expert needs 1–{maximum} layers and a positive 32-aligned tile")
     if not ane.is_native_available() or not ane._ext.ane_available():
         logger.warning("Qwen4 ANE shared expert native runtime is unavailable")
         return
 
+    bank = ane.ane_fused_bank_builder(tile) if use_bank else None
+    pending = []
     count = 0
     for index, layer in enumerate(model.language_model.model.layers):
         shared = getattr(layer.mlp, "shared_expert", None)
@@ -98,15 +106,30 @@ def configure_qwen4_ane_shared(model):
             weights = _dequantize_shared(shared)
             if weights is None:
                 continue
-            program = ane._ext.ane_compile_swiglu_down(*weights, tile, 0)
+            if bank is not None:
+                bank.add(*weights)
+                pending.append((shared, index))
+            else:
+                program = ane._ext.ane_compile_swiglu_down(*weights, tile, 0)
+                _install_shared_dispatch(type(shared))
+                shared._omlx_ane_prefill_state = SharedProjection(program, tile, index)
         except RuntimeError:
             logger.warning("Qwen4 ANE shared expert layer %d failed to compile", index, exc_info=True)
             continue
-        _install_shared_dispatch(type(shared))
-        shared._omlx_ane_prefill_state = SharedProjection(program, tile, index)
         count += 1
         if count == limit:
             break
+    if pending:
+        try:
+            programs = bank.compile(0, 0, len(pending))
+        except RuntimeError:
+            logger.warning("Qwen4 ANE shared expert procedure bank failed to compile", exc_info=True)
+            count = 0
+        else:
+            lock = Lock()
+            for (shared, index), program in zip(pending, programs, strict=True):
+                _install_shared_dispatch(type(shared))
+                shared._omlx_ane_prefill_state = SharedProjection(program, tile, index, bank_lock=lock)
     model._omlx_ane_mlp_prefill_count = count
     model._omlx_ane_resident_program_count = count
-    logger.info("Qwen4 ANE shared expert compiled %d layers for tile %d", count, tile)
+    logger.info("Qwen4 ANE shared expert compiled %d layers for tile %d (bank=%s)", count, tile, use_bank)
