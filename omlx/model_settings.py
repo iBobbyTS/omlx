@@ -38,10 +38,8 @@ SETTINGS_VERSION = 3
 # Keep API validation and runtime normalization on the same contract.
 MAX_LIGHTNING_MTP_DRAFT_TOKENS = 8
 
-# These families keep the MTP head resident while backbone experts stream.
-# qwen4_exp (Qwen3.8-Flash-Next) drafts from its embedded native head, whose
-# experts the generic SwitchGLU adapter leaves resident (see
-# apply_moe_expert_offload's mtp_resident).
+# The M4 Max shared Qwen4 layout also streams the draft layer's routed experts.
+# Other eligible layouts keep the draft head resident.
 MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "deepseek_v41",
     "glm5_next",
@@ -135,6 +133,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
     if model_type == "k2_horizon":
         return "k2"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
+        return "qwen"
+    if is_qwen4_exp_model_type(model_type):
         return "qwen"
     return None
 

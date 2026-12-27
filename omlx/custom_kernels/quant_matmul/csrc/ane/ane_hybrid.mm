@@ -33,6 +33,8 @@
 #include <thread>
 #include <vector>
 
+#include "mlx/backend/cpu/encoder.h"
+#include "mlx/transforms.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/metal.h"
@@ -65,7 +67,7 @@ enum ProfileMetric : size_t {
 
 using ProfileCategory =
     std::array<std::atomic<uint64_t>, kProfileMetricCount>;
-ProfileCategory g_ane_profile[2]{};
+ProfileCategory g_ane_profile[4]{};
 std::atomic<uint64_t> g_previous_ane_done_ns{0};
 std::atomic<bool> g_ane_profile_enabled{false};
 
@@ -421,7 +423,7 @@ NSString *int8_linear_mil(int input_dim, int output_dim, int sequence_length) {
           sequence_length];
 }
 
-NSString *int8_linear_bank_mil(
+NSString *linear_bank_mil(
     const std::vector<std::pair<int, int>> &shapes,
     const std::vector<std::pair<uint64_t, uint64_t>> &weight_offsets,
     int sequence_length) {
@@ -435,16 +437,31 @@ NSString *int8_linear_bank_mil(
     const int output_dim = shapes[index].second;
     [mil appendFormat:
              @"  func procedure%03zu<ios18>(tensor<fp16, [1, %d, 1, %d]> "
-              "x) {\n"
-              "    tensor<fp16, [%d, %d, 1, 1]> w = "
+              "x) {\n", index, input_dim, sequence_length];
+    const auto [data, scale] = weight_offsets[index];
+    if (!scale) {
+      [mil appendFormat:
+               @"    tensor<fp16, [%d, %d, 1, 1]> w = const()[name=string(\"w\"), "
+                "val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+                "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n",
+           output_dim, input_dim, output_dim, input_dim,
+           static_cast<unsigned long long>(data)];
+    } else {
+      [mil appendFormat:
+               @"    tensor<fp16, [%d, %d, 1, 1]> w = "
               "constexpr_blockwise_shift_scale(data=tensor<int8, [%d, %d, 1, "
               "1]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), "
               "offset=uint64(%llu))), "
               "scale=tensor<fp16, [%d, 1, 1, 1]>(BLOBFILE(path=string("
               "\"@model_path/weights/weight.bin\"), "
               "offset=uint64(%llu))))"
-              "[name=string(\"dequant\")];\n"
-              "    string pt = const()[name=string(\"pt\"), "
+              "[name=string(\"dequant\")];\n",
+           output_dim, input_dim, output_dim, input_dim,
+           static_cast<unsigned long long>(data), output_dim,
+           static_cast<unsigned long long>(scale)];
+    }
+    [mil appendFormat:
+             @"    string pt = const()[name=string(\"pt\"), "
               "val=string(\"valid\")];\n"
               "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
               "val=tensor<int32, [2]>([1,1])];\n"
@@ -457,11 +474,6 @@ NSString *int8_linear_bank_mil(
               "conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, "
               "strides=st, weight=w, x=x)[name=string(\"conv\")];\n"
               "  } -> (y);\n",
-         index, input_dim, sequence_length, output_dim, input_dim, output_dim,
-         input_dim,
-         static_cast<unsigned long long>(weight_offsets[index].first),
-         output_dim,
-         static_cast<unsigned long long>(weight_offsets[index].second),
          output_dim, sequence_length];
   }
   [mil appendString:@"}\n"];
@@ -700,6 +712,11 @@ struct AneIOSurface {
 
 } // namespace
 
+struct AneSurfaceOrder {
+  std::mutex submission;
+  std::optional<mlx::core::array> last_read;
+};
+
 class SharedAneProgram {
 public:
   SharedAneProgram(id model, const AneLoadResult &load_result,
@@ -766,6 +783,7 @@ public:
   NSString *cache_lock_entry_;
   NSDictionary *execution_options_;
   std::mutex evaluation_mutex_;
+  AneSurfaceOrder order_;
 
 private:
   std::map<std::pair<bool, size_t>, AneIOSurface> io_surfaces_;
@@ -1270,6 +1288,7 @@ public:
   std::mutex state_mutex_;
   std::condition_variable completion_cv_;
   std::shared_ptr<SharedAneProgram> shared_program_;
+  AneSurfaceOrder order_;
 };
 
 AneLinearModel::AneLinearModel(std::unique_ptr<Impl> impl)
@@ -1439,7 +1458,7 @@ void ane_profile_reset() {
 
 std::vector<double> ane_profile_snapshot() {
   std::vector<double> result;
-  result.reserve(2 * kProfileMetricCount);
+  result.reserve(std::size(g_ane_profile) * kProfileMetricCount);
   for (const auto &category : g_ane_profile) {
     for (const auto &metric : category) {
       result.push_back(static_cast<double>(
@@ -1476,14 +1495,16 @@ std::shared_ptr<AneLinearModel> ane_compile_linear(
 struct AneLinearBankBuilder::Impl {
   struct Chunk {
     QuantizedMatrix quantized;
+    std::vector<_Float16> dense;
     int input_dim;
     int output_dim;
   };
   int sequence_length = 0;
   std::vector<Chunk> chunks;
+  bool fp16 = false;
 };
 
-AneLinearBankBuilder::AneLinearBankBuilder(int sequence_length)
+AneLinearBankBuilder::AneLinearBankBuilder(int sequence_length, bool fp16)
     : impl_(std::make_unique<Impl>()) {
   if (!ane_available()) {
     throw std::runtime_error("Private ANE runtime is unavailable.");
@@ -1492,6 +1513,7 @@ AneLinearBankBuilder::AneLinearBankBuilder(int sequence_length)
     throw std::invalid_argument("Invalid ANE linear procedure bank shape.");
   }
   impl_->sequence_length = sequence_length;
+  impl_->fp16 = fp16;
 }
 
 AneLinearBankBuilder::~AneLinearBankBuilder() = default;
@@ -1503,14 +1525,12 @@ void AneLinearBankBuilder::add(const array &weight) {
     throw std::invalid_argument(
         "ANE bank weights must be contiguous rank-2 float32 MLX arrays.");
   }
-  // Quantize to the INT8 program format now so the caller can drop the fp32
-  // staging array immediately; the retained chunk is a quarter of its size.
-  Impl::Chunk chunk{
-      quantize_rows(weight.data<float>(), static_cast<int>(weight.shape(0)),
-                    static_cast<int>(weight.shape(1))),
-      static_cast<int>(weight.shape(1)),
-      static_cast<int>(weight.shape(0)),
-  };
+  Impl::Chunk chunk{{}, {}, weight.shape(1), weight.shape(0)};
+  if (impl_->fp16) {
+    chunk.dense = fp16_rows(weight.data<float>(), chunk.output_dim, chunk.input_dim);
+  } else {
+    chunk.quantized = quantize_rows(weight.data<float>(), chunk.output_dim, chunk.input_dim);
+  }
   impl_->chunks.emplace_back(std::move(chunk));
 }
 
@@ -1540,6 +1560,13 @@ AneLinearBankBuilder::compile(int ane_instance, int start, int stop) {
     std::vector<std::pair<uint64_t, uint64_t>> weight_offsets;
     weight_offsets.reserve(span);
     for (int index = start; index < stop; ++index) {
+      if (impl_->fp16) {
+        const auto &dense = impl_->chunks[index].dense;
+        const auto offset = append_blob_chunk(
+            weight_blob, dense.data(), dense.size() * sizeof(_Float16), 1);
+        weight_offsets.emplace_back(offset, 0);
+        continue;
+      }
       const auto &quantized = impl_->chunks[index].quantized;
       uint64_t data_offset = append_blob_chunk(
           weight_blob,
@@ -1552,10 +1579,10 @@ AneLinearBankBuilder::compile(int ane_instance, int start, int stop) {
       weight_offsets.emplace_back(data_offset, scale_offset);
     }
     auto *weight_header = static_cast<uint32_t *>(weight_blob.mutableBytes);
-    weight_header[0] = static_cast<uint32_t>(span * 2);
+    weight_header[0] = static_cast<uint32_t>(impl_->fp16 ? span : span * 2);
     weight_header[1] = 2;
     NSData *mil =
-        [int8_linear_bank_mil(shapes, weight_offsets, sequence_length)
+        [linear_bank_mil(shapes, weight_offsets, sequence_length)
             dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *weight_map = @{
       @"@model_path/weights/weight.bin" :
@@ -1591,7 +1618,7 @@ AneLinearBankBuilder::compile(int ane_instance, int start, int stop) {
           index);
       const auto &quantized = impl_->chunks[start + index].quantized;
       impl->weight_bytes_ =
-          quantized.data.size() +
+          quantized.data.size() + impl_->chunks[start + index].dense.size() * sizeof(_Float16) +
           quantized.scales.size() * sizeof(quantized.scales.front());
       result.emplace_back(new AneLinearModel(std::move(impl)));
     }
@@ -1625,6 +1652,134 @@ ane_compile_fp16_linear(const array &weight, int sequence_length) {
       weight.data<float>(), static_cast<int>(weight.shape(0)),
       static_cast<int>(weight.shape(1)), sequence_length, true);
   return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
+}
+
+namespace {
+
+class AneSurfaceIO : public Primitive {
+ public:
+  AneSurfaceIO(Stream stream, std::shared_ptr<AneLinearModel> model, bool pack)
+      : Primitive(stream), model_(std::move(model)), pack_(pack) {}
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("ANE surface conversion requires Metal.");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &device = metal::device(stream().device);
+    auto &encoder = metal::get_command_encoder(stream());
+    auto library = device.get_library("omlx_quant_matmul_kernels", binary_dir());
+    const auto &x = inputs.front();
+    auto &output = outputs.front();
+    const auto dtype = pack_ ? x.dtype() : output.dtype();
+    const char *name = dtype == float16 ? "qwen4_ane_half"
+        : pack_ ? "qwen4_ane_from_bfloat16_t" : "qwen4_ane_to_bfloat16_t";
+    encoder.set_compute_pipeline_state(device.get_kernel(name, library));
+    int width = pack_ ? model_->input_dim() : model_->sequence_length();
+    int height = pack_ ? model_->sequence_length() : model_->output_dim();
+    output.set_data(allocator::malloc(output.nbytes()));
+    if (pack_) {
+      encoder.set_input_array(x, 0);
+      encoder.set_buffer(model_->input_buffer(), 1);
+      if (inputs.size() > 1) {
+        // Register the previous read with MLX's Metal encoder fence tracker.
+        encoder.set_input_array(inputs[1], 4);
+      }
+    } else {
+      encoder.set_buffer(model_->output_buffer(), 0);
+      encoder.set_output_array(output, 1);
+      // The next pack must depend on this read, without owning its full result.
+      auto &fence = outputs[1];
+      fence.set_data(allocator::malloc(fence.nbytes()));
+      encoder.set_output_array(fence, 4);
+    }
+    encoder.set_bytes(width, 2);
+    encoder.set_bytes(height, 3);
+    encoder.dispatch_threadgroups(MTL::Size(width / 32, height / 32, 1),
+                                  MTL::Size(32, 8, 1));
+    encoder.get_command_buffer()->addCompletedHandler(
+        MTL::HandlerFunction([model = model_](MTL::CommandBuffer *) {}));
+  }
+  DEFINE_NAME(AneSurfaceIO);
+
+ private:
+  std::shared_ptr<AneLinearModel> model_;
+  bool pack_;
+};
+
+class AneExecute : public Primitive {
+ public:
+  AneExecute(Stream stream, std::shared_ptr<AneLinearModel> model, int category)
+      : Primitive(stream), model_(std::move(model)), category_(category) {}
+
+  void eval_gpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("ANE evaluation requires a CPU stream.");
+  }
+
+  void eval_cpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &out = outputs.front();
+    out.set_data(allocator::malloc(out.nbytes()));
+    auto &encoder = cpu::get_command_encoder(stream());
+    encoder.set_input_array(inputs.front());
+    encoder.set_output_array(out);
+    const bool profiling = ane_profile_enabled();
+    encoder.dispatch([model = model_, category = category_, profiling] {
+      const uint64_t start = profiling ? profile_now_ns() : 0;
+      const auto ticket = model->begin(nullptr);
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        model->execute(ticket);
+      });
+      model->wait(ticket);
+      if (profiling) {
+        profile_add(category, kOperations, 1);
+        profile_add(category, kAne0EvalNs, profile_now_ns() - start);
+      }
+    });
+  }
+  DEFINE_NAME(AneExecute);
+
+ private:
+  std::shared_ptr<AneLinearModel> model_;
+  int category_;
+};
+
+}  // namespace
+
+array ane_parallel(const array &x, const std::shared_ptr<AneLinearModel> &model,
+                   std::vector<array> independent, int category) {
+  if (!model || x.ndim() != 2 ||
+      (x.dtype() != float16 && x.dtype() != bfloat16) ||
+      x.shape(0) != model->sequence_length() || x.shape(1) != model->input_dim() ||
+      model->sequence_length() % 32 || model->input_dim() % 32 ||
+      model->output_dim() % 32 || category < 0 ||
+      static_cast<size_t>(category) >= std::size(g_ane_profile)) {
+    throw std::invalid_argument("Invalid ANE surface dimensions, dtype, or category.");
+  }
+  const auto gpu = default_stream(Device::gpu);
+  const auto worker = default_stream(Device::cpu);
+  auto &impl = *model->impl_;
+  auto &order = impl.shared_program_ ? impl.shared_program_->order_ : impl.order_;
+  std::lock_guard<std::mutex> lock(order.submission);
+  std::vector<array> inputs{contiguous(x, false, gpu)};
+  if (order.last_read) {
+    inputs.push_back(*order.last_read);
+  }
+  auto packed = array({1}, mlx::core::uint32,
+                      std::make_shared<AneSurfaceIO>(gpu, model, true), std::move(inputs));
+  auto ready = array({1}, mlx::core::uint32,
+                     std::make_shared<AneExecute>(worker, model, category), {packed});
+  auto outputs = array::make_arrays(
+      {{model->sequence_length(), model->output_dim()}, {1}},
+      {x.dtype(), mlx::core::uint32},
+      std::make_shared<AneSurfaceIO>(gpu, model, false), {ready});
+  async_eval(packed);
+  async_eval(ready);
+  async_eval(std::move(independent));
+  async_eval(outputs);
+  order.last_read = outputs[1];
+  return outputs[0];
 }
 
 class AnePlanarPrimitive : public Primitive {

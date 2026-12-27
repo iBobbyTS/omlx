@@ -198,6 +198,10 @@ class RuntimePLEForkTests(unittest.TestCase):
         e._owner_pid = os.getpid()
         e._prefetch_lock = threading.Lock()
         e._prefetch_closed = False
+        # The native row plan exports the mmap until its close.
+        e._mapped_rows = types.SimpleNamespace(
+            close=memoryview(self.reader._mapping).release
+        )
         e._pending = {b"pending": (None, Future())}
         e._prefetch_executor = ThreadPoolExecutor(max_workers=1)
         e._readers = {"rows": self.reader}
@@ -218,6 +222,7 @@ class RuntimePLEForkTests(unittest.TestCase):
                 future.result(timeout=0.03)
             for call in (
                 lambda: e.prefetch(object()),
+                lambda: e.read_cpu(object()),
                 lambda: e(object()),
                 lambda: self.reader.rows_np("weight", [0]),
                 lambda: NS["_SafeTensorMMap"](self.path),

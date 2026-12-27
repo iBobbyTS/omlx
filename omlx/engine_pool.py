@@ -959,7 +959,10 @@ class EnginePool:
 
             estimate = qwen4_exp_residency_estimate(entry.model_path)
             if getattr(settings, "moe_expert_offload_enabled", False):
-                from .patches.moe_expert_offload import estimate_offload_admission_bytes
+                from .patches.moe_expert_offload import (
+                    estimate_offload_admission_bytes,
+                    share_qwen4_mtp_experts,
+                )
 
                 fraction = settings.moe_expert_offload_resident_fraction
                 # Price expert residency before deciding whether PLE must use SSD.
@@ -968,8 +971,8 @@ class EnginePool:
                     entry.model_path,
                     estimate.checkpoint_bytes,
                     fraction,
-                    # A resident native MTP head is not discounted as offloaded.
-                    mtp_resident=bool(getattr(settings, "mtp_enabled", False)),
+                    mtp_resident=bool(getattr(settings, "mtp_enabled", False))
+                    and not share_qwen4_mtp_experts(entry.model_path, settings),
                 )
                 # PLE estimates include a 5% allowance on checkpoint bytes;
                 # offloaded expert bytes must release the same allowance.
@@ -3970,6 +3973,14 @@ class EnginePool:
             if entry.runtime_settle_size is not None
             else resident_size
         )
+        if (
+            entry.config_model_type == "qwen4_moe"
+            and isinstance(entry.engine, VLMBatchedEngine)
+            and not external
+        ):
+            # The admission charge includes the untied table and the vision
+            # tower even if neither array was materialized on this instance.
+            settle_size = max(0, settle_size - entry.engine.deferred_weight_bytes())
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 

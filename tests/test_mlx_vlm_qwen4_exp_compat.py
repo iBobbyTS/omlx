@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import mlx_vlm.prompt_utils as vlm_prompt_utils
 import mlx_vlm.utils as vlm_utils
 import pytest
@@ -2331,6 +2332,63 @@ def test_disk_backed_ple_gathers_a_chunk_with_one_upload_per_tensor(tmp_path, bi
     embedding.close()
 
 
+def _mapped_ple(tmp_path, rows):
+    embedding, dense = _disk_ple(tmp_path, shards=2, rows=rows, dims=128, bits=4)
+    span = rows // 8
+    embedding.prepare_cpu(SimpleNamespace(
+        context_len=2, heads_per_ngram=8, eos_token_id=0,
+        layer_multipliers=mx.array([3, 5, 7]),
+        _head_row_ranges=[(i * span, (i + 1) * span) for i in range(16)],
+    ))
+    return embedding, dense
+
+
+def test_cached_prefill_rows_preserve_order_and_read_only_missing_rows(tmp_path):
+    embedding, table = _mapped_ple(tmp_path, 128)
+    plan = embedding._mapped_rows
+    try:
+        first = np.array([3, 8, 7, 10, 11, 136, 127, 128, 1, 14, 2], dtype=np.int64)
+        packed = np.empty((len(first), 80), np.uint8)
+        assert plan.read_prefill(first, packed) == len(first)
+        before = packed.copy()
+        packed.fill(0)
+        update = np.array([15, 3, 1, 8, 136, 128, 11, 2, 6, 14, 127], dtype=np.int64)
+        assert plan.read_prefill(update, packed) == 2
+        assert plan.read_prefill(first, packed) == 0
+        np.testing.assert_array_equal(packed, before)
+        indices = mx.array([[15, 3, 128, 127, 15, 6, 136, 7, 255, 0, 1, 3]])
+        embedding.prefetch(indices)
+        gathered = embedding(indices)
+        assert embedding.last_prefetch_hit
+        assert mx.array_equal(gathered, table[indices]).item()
+    finally:
+        embedding.close()
+    assert plan.storage() == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        plan.read_prefill(first, packed)
+
+
+def test_mapped_rows_validate_shape_bounds_and_cached_input_order(tmp_path):
+    embedding, table = _mapped_ple(tmp_path, 4096)
+    plan = embedding._mapped_rows
+    try:
+        output = np.empty((1, 80), np.uint8)
+        for invalid in (-1, 8192):
+            with pytest.raises(IndexError):
+                plan.read_prefill(np.array([invalid], dtype=np.int64), output)
+        with pytest.raises(ValueError):
+            plan.read_prefill(np.array([0], dtype=np.int64), output[:, :1].copy())
+        ids = np.arange(8192, dtype=np.int64)
+        out = np.empty((len(ids), 80), np.uint8)
+        assert plan.read_prefill(ids, out) == len(ids)
+        assert 0 < plan.storage() <= 52 * 1024**2
+        assert plan.read_prefill(ids, out) == 0
+        reverse = mx.array(ids[::-1].copy())[None]
+        assert mx.array_equal(embedding(reverse), table[reverse]).item()
+    finally:
+        embedding.close()
+
+
 def test_disk_backed_ple_rejects_out_of_range_indices(tmp_path):
     embedding, _ = _disk_ple(tmp_path, shards=2, rows=4, dims=32, bits=4)
     with pytest.raises(IndexError):
@@ -2664,3 +2722,28 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def test_qwen4_mapped_input_rows_keep_original_affine_bits_and_token_order(tmp_path):
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    raw = mx.arange(12 * 128).reshape(12, 128).astype(mx.bfloat16)
+    packed = mx.quantize(raw, group_size=64, bits=8)
+    path = tmp_path / "words.safetensors"
+    mx.save_safetensors(str(path), dict(zip(language._MappedTokens.names, packed, strict=True)))
+    reader = language._SafeTensorMMap(path)
+    words = language._MappedTokens(reader)
+    ids = mx.array([[11, 3, 0], [11, 5, 9]], dtype=mx.uint32)
+    try:
+        expected = mx.dequantize(*packed, group_size=64, bits=8)[ids]
+        actual = words(ids)
+        assert actual.shape == (2, 3, 128)
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+        for token in (-1, 12):
+            with pytest.raises(IndexError):
+                words(mx.array([token]))
+    finally:
+        reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        words(ids)

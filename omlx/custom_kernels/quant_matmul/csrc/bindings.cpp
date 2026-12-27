@@ -15,6 +15,7 @@
 #include "mxfp8_qmv.h"
 #include "nax.h"
 #include "oq_a8.h"
+#include "ple_rows.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -24,6 +25,7 @@ void register_bindings(nb::module_& m);
 }
 
 NB_MODULE(_ext, m) {
+  omlx::ple::register_rows(m);
   m.doc() = "Native quantized matmul and ANE offload kernels for oMLX";
 
   // ABI canary: when the extension is built with a nanobind whose ABI tag
@@ -183,7 +185,7 @@ NB_MODULE(_ext, m) {
           &omlx::quant_matmul::AneLinearModel::has_error);
   nb::class_<omlx::quant_matmul::AneLinearBankBuilder>(
       m, "AneLinearBankBuilder")
-      .def(nb::init<int>(), "sequence_length"_a)
+      .def(nb::init<int, bool>(), "sequence_length"_a, "fp16"_a = false)
       .def(
           "add",
           &omlx::quant_matmul::AneLinearBankBuilder::add,
@@ -242,6 +244,9 @@ NB_MODULE(_ext, m) {
       "weight"_a,
       "sequence_length"_a,
       nb::call_guard<nb::gil_scoped_release>());
+  m.def("ane_parallel", &omlx::quant_matmul::ane_parallel,
+        "x"_a, "model"_a, "independent"_a, "category"_a,
+        nb::call_guard<nb::gil_scoped_release>());
   m.def("ane_planar", &omlx::quant_matmul::ane_planar, "x"_a, "model"_a);
   m.def("ane_compile_program", &omlx::quant_matmul::ane_compile_program,
         "mil"_a, "weight_blob"_a, "input_dim"_a, "output_dim"_a,

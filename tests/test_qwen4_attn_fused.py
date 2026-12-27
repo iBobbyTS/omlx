@@ -122,9 +122,9 @@ _YARN_CONFIG = dataclasses.replace(
 )
 
 
-def _attention(seed: int, config=_CONFIG, bits: int | None = 6):
+def _attention(seed: int, config=_CONFIG, bits: int | None = 6, *, native_draft=False):
     mx.random.seed(seed)
-    attn = language.Qwen4ExpAttention(config)
+    attn = language.Qwen4ExpAttention(config, native_draft=native_draft)
     for _, module in attn.named_modules():
         if isinstance(module, nn.Linear):
             fan_in = module.weight.shape[1]
@@ -481,3 +481,212 @@ def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
     want_state = _state(cache)
     assert _bit_equal(got, want)
     assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@pytest.mark.skipif(not attn_fused.is_m4_max(), reason="Requires the M4 Max SDPA layout")
+@pytest.mark.parametrize(
+    "context,rows,groups",
+    [(0, 1, 2), (700, 3, 2), (1018, 6, 0), (1023, 1, 0),
+     (1024, 4, 2), (1500, 8, 2), (2040, 5, 2), (2060, 7, 2)],
+)
+def test_m4_max_attention_preserves_output_and_state(monkeypatch, context, rows, groups):
+    config = dataclasses.replace(_CONFIG, hidden_size=2048, num_attention_heads=16)
+    monkeypatch.setitem(globals(), "_CONFIG", config)
+    attn = _attention(112, config=config, bits=8)
+    cache = _prefill(attn, context, seed=27)
+    calls = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11, 13))
+    assert calls == [rows] * groups
+
+
+@pytest.mark.skipif(
+    not attn_fused.is_m4_max(), reason="M4 Max attention partition counts"
+)
+@pytest.mark.parametrize(
+    "past, rows, plan",
+    [
+        (2051, 2, 128),
+        (4096, 5, 128),
+        (8176, 16, 128),
+        (8190, 5, None),
+        (8192, 4, 256),
+        (16385, 8, 256),
+        (32768, 4, 512),
+    ],
+)
+def test_packed_qsa_preserves_one_row_output_and_rollback(
+    monkeypatch, past, rows, plan
+):
+    config = dataclasses.replace(_CONFIG, hidden_size=2048, num_attention_heads=16)
+    attention = _attention(29, config)
+    cache = language.QSAKVCache()
+    keys = mx.random.normal((1, 2, past, 256), dtype=mx.bfloat16)
+    values = mx.random.normal(keys.shape, dtype=mx.bfloat16)
+    index = mx.random.normal((1, past, 128), dtype=mx.bfloat16)
+    cache.update_and_fetch(keys, values)
+    cache.update_indexer(index, _positions(0, past))
+    mx.eval(cache.state)
+    x = mx.random.normal((1, rows, config.hidden_size), dtype=mx.bfloat16)
+    extra = mx.random.normal((1, 1, config.hidden_size), dtype=mx.bfloat16)
+    visits = []
+    attend = language.qsa_partition.attend
+
+    def record(q, k, v, mask, scale, blocks):
+        visits.append((blocks, mask.dtype))
+        return attend(q, k, v, mask, scale, blocks)
+
+    monkeypatch.setattr(language.qsa_partition, "attend", record)
+    output = _step(attention, cache, x)
+    assert visits == ([(plan, mx.uint32)] if plan else [])
+    state = _state(cache)
+    cache.trim(rows - 1)
+    after = _step(attention, cache, extra)
+    cache.trim(2)
+    serial = [_step(attention, cache, x[:, i : i + 1]) for i in range(rows)]
+    assert _bit_equal(output, mx.concatenate(serial, axis=1))
+    for actual, expected in zip(state, _state(cache), strict=True):
+        assert _bit_equal(actual, expected)
+    cache.trim(rows - 1)
+    assert _bit_equal(after, _step(attention, cache, extra))
+
+
+@pytest.mark.skipif(
+    not attn_fused.is_m4_max(), reason="M4 Max attention partition counts"
+)
+def test_packed_qsa_ties_keep_recent_blocks_and_individual_tail_tokens():
+    past = 4096
+    rows = 5
+    query = mx.zeros((1, 4, rows, 128), dtype=mx.bfloat16)
+    pooled = mx.zeros((1, (past + rows) // 4, 128), dtype=mx.bfloat16)
+    words = language.qsa_partition.packed_mask(query, pooled, past, 128).tolist()
+    for i, partitions in enumerate(words):
+        end = past + i + 1
+        kept = [
+            j
+            for j in range(end)
+            if (partitions[(j % 128) // 4][j // 4096] >> ((j // 128) % 32)) & 1
+        ]
+        assert kept == list(range((end // 4 - 512) * 4, end))
+
+
+@pytest.mark.skipif(not attn_fused.is_m4_max(), reason="M4 Max prefill schedule")
+def test_qwen4_prompt_layer_uses_selected_blocks_only_inside_its_calibrated_range(
+    monkeypatch,
+):
+    cfg = dataclasses.replace(
+        _CONFIG,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_hidden_layers=40,
+        layer_types=_CONFIG.layer_types * 10,
+    )
+    seen = []
+    qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
+    kernel = qsa_fast.qsa_blocks.attend
+
+    def track(q, k, v, selected, past):
+        seen.append((q.shape[2], selected.shape[-1], past))
+        return kernel(q, k, v, selected, past)
+
+    monkeypatch.setattr(qsa_fast.qsa_blocks, "attend", track)
+    past, width = 2052, 128
+    mx.random.seed(478)
+    x = mx.random.normal((1, width, cfg.hidden_size), dtype=mx.bfloat16)
+    for layer, expected in ((3, False), (39, True)):
+        seen.clear()
+        attn = language.Qwen4ExpAttention(cfg, layer_idx=layer)
+        assert not attn._draft_blocks
+        attn.set_dtype(mx.bfloat16)
+        cache = language.QSAKVCache()
+        keys = mx.random.normal((1, 2, past, 256), dtype=mx.bfloat16)
+        values = mx.random.normal(keys.shape, dtype=mx.bfloat16)
+        indices = mx.random.normal((1, past, 128), dtype=mx.bfloat16)
+        cache.update_and_fetch(keys, values)
+        cache.update_indexer(indices, _positions(0, past))
+        y = attn(x, mask="causal", cache=cache, position_ids=_positions(past, width))
+        assert mx.isfinite(y).all().item()
+        assert cache.offset == past + width
+        assert seen == ([(width, 512, past)] if expected else [])
+
+
+@pytest.mark.skipif(not attn_fused.is_m4_max(), reason="M4 Max block selection")
+def test_qsa_mask_and_chronological_indices_agree_with_partition_ties():
+    past, rows = 8195, 5
+    pooled = mx.zeros((1, (past + rows) // 4, 128), dtype=mx.bfloat16)
+    q = mx.zeros((1, 4, rows, 128), dtype=mx.bfloat16)
+    chosen = language.qsa_partition.select_blocks(q, pooled, past).tolist()
+    for i, selected in enumerate(chosen):
+        count = (past + i + 1) // 4
+        assert selected == list(range(count - 512, count))
+
+
+@pytest.mark.skipif(not attn_fused.is_m4_max(), reason="M4 Max draft head")
+@pytest.mark.parametrize("past", [2050, 2051, 4097, 8192])
+@pytest.mark.parametrize("fused", [False, True])
+def test_native_draft_supports_single_row_rejection_and_replay(
+    monkeypatch, past, fused
+):
+    cfg = dataclasses.replace(
+        _CONFIG,
+        num_attention_heads=16,
+        hidden_size=2048,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+    )
+    monkeypatch.setitem(globals(), "_CONFIG", cfg)
+    attn = _attention(923, cfg, bits=8, native_draft=True)
+    assert attn._draft_blocks and attn._register_prefill
+    cache = _prefill(attn, past, 82)
+    calls = []
+    run = language.qsa_blocks.attend_blocks
+
+    def observe(q, k, v, selected, offset, *args, **kwargs):
+        calls.append((q.shape[2], offset))
+        return run(q, k, v, selected, offset, *args, **kwargs)
+
+    monkeypatch.setattr(language.qsa_blocks, "attend_blocks", observe)
+    if not fused:
+        monkeypatch.setattr(attn, "_fused_projections_ready", lambda *args: False)
+    mx.random.seed(213)
+    x = mx.random.normal((1, 1, 2048), dtype=mx.bfloat16)
+    positions = _positions(past, 1)[0]
+
+    def step():
+        res = attn(x, cache=cache, position_ids=positions)
+        mx.eval(res)
+        assert cache.offset == cache._index_offset == past + 1
+        return res
+
+    result = step()
+    full = _state(cache)
+    cache.trim(1)
+    assert _bit_equal(result, step())
+    assert calls == ([(1, past)] * 2 if past >= 2051 else [])
+    for actual, previous in zip(_state(cache), full, strict=True):
+        assert _bit_equal(actual, previous)
+
+
+@pytest.mark.skipif(not attn_fused.is_m4_max(), reason="M4 Max draft head")
+def test_single_layer_config_does_not_opt_into_native_draft_arithmetic(monkeypatch):
+    cfg = dataclasses.replace(
+        _CONFIG,
+        num_attention_heads=16,
+        hidden_size=2048,
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+    )
+    monkeypatch.setitem(globals(), "_CONFIG", cfg)
+    attn = _attention(923, cfg, bits=8)
+    assert not attn._draft_blocks
+    cache = _prefill(attn, 2051, 79)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("direct block decode requires the embedded MTP head")
+
+    monkeypatch.setattr(language.qsa_blocks, "attend_blocks", unexpected)
+    result = attn(
+        mx.random.normal((1, 1, 2048), dtype=mx.bfloat16),
+        cache=cache,
+        position_ids=_positions(2051, 1)[0],
+    )
+    assert mx.isfinite(result).all().item()
+    assert cache.offset == cache._index_offset == 2052

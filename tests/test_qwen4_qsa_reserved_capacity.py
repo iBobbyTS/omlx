@@ -12,6 +12,7 @@ import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.scheduler import Scheduler
+from test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -257,3 +258,105 @@ def test_reserved_qsa_prefill_and_decode_match_unreserved_model():
         actual = model(token, cache=reserved).logits
         mx.eval(expected, actual)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.parametrize("tokens", [144, 402, 1024, 4021, 8192])
+def test_bounded_reply_allocation_does_not_copy_short_prompt_twice(tokens):
+    cache = language.QSAKVCache(compact_prompts=True)
+    cache.reserve_index_capacity(tokens)
+    _append_kv(cache, 0, tokens)
+    expected = ((tokens + 255) // 256) * 256 + 1024
+    assert cache.keys.shape[2] == expected
+    assert cache.prefill_capacity_bytes(tokens) == 0
+    _append_kv(cache, tokens, expected)
+    assert cache.keys.shape[2] == expected
+    _append_kv(cache, expected, expected + 1)
+    assert cache.offset == expected + 1
+    assert mx.array_equal(cache.state[0].reshape(-1), mx.arange(expected + 1)).item()
+
+
+def test_short_reservation_is_scoped_to_one_prompt():
+    cache = language.QSAKVCache(compact_prompts=True)
+    cache.reserve_index_capacity(512)
+    _append_kv(cache, 0, 512)
+    _append(cache, 0, 512)
+    assert cache.keys.shape[2] == 1536
+    assert _capacity(cache) == 2048
+    snapshot = cache.prefix_cache_snapshot()
+    restored = language.QSAKVCache.from_state(snapshot["state"], snapshot["meta_state"])
+    _append(restored, 512, 513)
+    assert restored.index_keys.shape[1] == 513
+    assert restored._reserved_capacity(513) == 768 + 8192
+    cache.prefix_cache_restore(snapshot)
+    assert cache._index_reserved_tokens == 0
+    assert cache.index_step == cache.step == 8192
+    cache.reserve_index_capacity(5000)
+    cache.reserve_prefill_capacity(5000)
+    assert cache.keys.shape[2] == 5120 + 1024
+    _append_kv(cache, 512, 5000)
+    _append(cache, 512, 5000)
+    assert mx.array_equal(cache.state[0].reshape(-1), mx.arange(5000)).item()
+    cache.reserve_index_capacity(10000)
+    assert cache.index_step == cache.step == 8192
+    assert cache._index_reserved_tokens == 10000
+    assert cache._reserved_capacity(10000) == 10240 + 8192
+
+
+def test_compact_qsa_reservation_uses_only_the_configured_language_model():
+    config = _tiny_config()
+    model = language.LanguageModel(config.text_config, config)
+    for compact in (False, True):
+        model._omlx_compact_qsa = compact
+        cache = next(c for c in model.make_cache() if isinstance(c, language.QSAKVCache))
+        cache.reserve_index_capacity(402)
+        assert cache.step == (1536 if compact else 8192)
+
+
+@pytest.mark.parametrize("tokens", [8193, 16385, 32769])
+def test_partial_expert_qsa_keeps_long_history_after_capacity_growth(tokens):
+    cache = language.QSAKVCache(compact_prompts=True, compact_history=True)
+    cache.reserve_index_capacity(tokens)
+    assert cache.step == 8192
+    assert cache._index_reserved_tokens == tokens + 1024
+    expected = ((tokens + 255) // 256) * 256 + 1024
+    _append_kv(cache, 0, 4096)
+    _append(cache, 0, 4096)
+    mx.eval(cache.reserve_prefill_capacity(tokens))
+    assert cache.keys.shape[2] == expected
+    assert cache.prefill_capacity_bytes(tokens) == 0
+    _append_kv(cache, 4096, tokens)
+    _append(cache, 4096, tokens)
+    assert cache.keys.shape[2] == expected
+    snapshot = cache.prefix_cache_snapshot()
+    _append_kv(cache, tokens, expected)
+    _append(cache, tokens, expected)
+    assert cache.keys.shape[2] == expected
+    _append_kv(cache, expected, expected + 3)
+    _append(cache, expected, expected + 3)
+    assert cache.keys.shape[2] == expected + 8192
+    assert mx.array_equal(cache.state[0].reshape(-1), mx.arange(expected + 3)).item()
+    assert mx.array_equal(cache.state[1], cache.state[0]).item()
+    assert mx.array_equal(cache.index_keys.reshape(-1), mx.arange(8 * (expected + 3))).item()
+    cache.prefix_cache_restore(snapshot)
+    assert cache._index_reserved_tokens == cache._reply_space == 0
+    assert cache.index_step == cache.step == 8192
+    cache.reserve_index_capacity(tokens + 7)
+    mx.eval(cache.reserve_prefill_capacity(tokens + 7))
+    _append_kv(cache, tokens, tokens + 7)
+    _append(cache, tokens, tokens + 7)
+    assert cache.keys.shape[2] == expected
+    assert mx.array_equal(cache.state[0].reshape(-1), mx.arange(tokens + 7)).item()
+    assert mx.array_equal(cache.index_position_ids.reshape(-1), mx.arange(tokens + 7)).item()
+
+
+def test_long_reply_space_is_limited_to_partial_expert_caches():
+    config = _tiny_config()
+    model = language.LanguageModel(config.text_config, config)
+    for compact, step in ((False, 4096), (True, 0), (True, 4096)):
+        model._omlx_compact_qsa = compact
+        model._omlx_expert_prefill_step = step
+        cache = next(c for c in model.make_cache() if isinstance(c, language.QSAKVCache))
+        cache.reserve_index_capacity(16384)
+        expected = 1024 if compact and step else 8192
+        assert cache._reserved_capacity(16384) == 16384 + expected
+        assert cache.step == 8192

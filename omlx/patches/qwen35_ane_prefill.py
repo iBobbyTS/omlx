@@ -3502,6 +3502,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
             "_omlx_ane_prefill_state",
             "_omlx_ane_gdn_state",
             "_omlx_ane_fused_down_state",
+            "_omlx_qwen4_ane",
         ):
             state = getattr(module, state_attr, None)
             if state is None:
@@ -3575,6 +3576,7 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
             ("_omlx_ane_prefill_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_fused_down_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_gdn_state", "_omlx_ane_gdn_failed"),
+            ("_omlx_qwen4_ane", "_omlx_ane_prefill_failed"),
         ):
             if getattr(module, state_attr, None) is None:
                 continue

@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -961,6 +962,36 @@ class TestBenchmarkEngineSelection:
 
         assert run.status == "completed"
         assert engine.calls[0]["max_tokens"] == 128
+
+    @pytest.mark.asyncio
+    async def test_ane_trace_does_not_retain_vlm_weights_during_unload(self):
+        class Loaded:
+            _omlx_ane_mlp_prefill_count = 40
+            _omlx_ane_gdn_prefill_count = 29
+
+        engine = _FakeBenchEngine()
+        engine._vlm_model = Loaded()
+        owner = weakref.ref(engine._vlm_model)
+        released = []
+        settings = SimpleNamespace(qwen35_ane_prefill_enabled=True)
+        pool = _FakeBenchEnginePool(settings=settings, engine=engine)
+
+        async def unload(model_id):
+            engine._vlm_model = None
+            released.append((model_id, owner() is None))
+
+        pool._unload_engine = unload
+        run = BenchmarkRun(
+            bench_id="benchmark-ane-unload",
+            request=BenchmarkRequest(
+                model_id="test-model", prompt_lengths=[1024], generation_length=1
+            ),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+        assert run.status == "completed"
+        assert released == [("test-model", True)]
+        assert run.results[0]["ane_trace"]["categories"]["mlp"]["compiled_layers"] == 40
 
     @pytest.mark.asyncio
     async def test_ane_warmup_executes_a_full_2048_token_prefill(self):
@@ -2395,6 +2426,33 @@ class TestAneBenchmarkTrace:
         assert "model_calls=1" in summary
         assert "model_call_widths=4096x1" in summary
         assert "full_ane_tiles=2" in summary
+
+    def test_ane_trace_counts_padded_tiles_and_distinct_qwen4_projections(self):
+        trace = _log_ane_benchmark_trace(
+            pp_len=5121,
+            prefill_duration_s=1.0,
+            config={
+                "sequence_length": 2048,
+                "compiled_mlp_layers": 40,
+                "compiled_gdn_layers": 29,
+                "pipeline": {
+                    "minimum": 512,
+                    "output_minimum": 1280,
+                    "query_minimum": 1024,
+                    "query_layers": 10,
+                    "loaded": [40, 29, 29, 10],
+                    "indexer_budget": 2048,
+                },
+            },
+            profile={},
+            scheduler_trace={"chunk_tokens": [2048, 2048, 1024]},
+        )
+        expected = {
+            kind: stats["expected_operations"]
+            for kind, stats in trace["categories"].items()
+        }
+        assert expected == {"mlp": 120, "gdn": 87, "gdn_output": 58, "qsa": 20}
+        assert trace["gpu_tail_tokens"] == 0
 
     def test_expectations_follow_compiled_layers(self, caplog):
         with caplog.at_level(logging.INFO):

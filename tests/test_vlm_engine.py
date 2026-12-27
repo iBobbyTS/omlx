@@ -14,6 +14,7 @@ import base64
 import importlib
 import io
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +32,10 @@ from omlx.patches.mlx_vlm_glm5_next_compat import (
 
 try:
     import mlx.core as mx
+    import mlx.nn as nn
 
     from omlx.engine import vlm as vlm_module
+    from omlx.utils.model_loading import materialize_lazy_state
 
     HAS_MLX = True
 except ImportError:
@@ -3966,3 +3969,47 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+@pytest.mark.parametrize("recast", [False, True])
+def test_qwen4_materializes_media_on_the_original_loader_thread(recast):
+    settings = SimpleNamespace(
+        mtp_enabled=True, qwen4_ple_ssd_offload=True, activation_fp16_enabled=recast
+    )
+    engine = _make_engine(model_settings=settings)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen4_moe")
+    engine._vlm_model = model
+    parts = ("vision_tower", "language_model", "mtp")
+    visits = []
+
+    def load():
+        for n, name in enumerate(parts):
+            module = nn.Module()
+            module.value = mx.arange(4) + n
+            setattr(model, name, module)
+        engine._materialize_vlm_state()
+        return threading.get_ident()
+
+    def observe(module):
+        visits.append((threading.get_ident(), module))
+        materialize_lazy_state(module)
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as loader,
+        ThreadPoolExecutor(max_workers=1) as worker,
+        patch("omlx.engine_core.get_mlx_executor", return_value=loader),
+        patch("omlx.utils.model_loading.materialize_lazy_state", side_effect=observe),
+    ):
+        owner = loader.submit(load).result()
+        assert worker.submit(lambda: model.language_model.value.tolist()).result() == [1, 2, 3, 4]
+        if recast:
+            assert visits == [(owner, model)]
+            assert engine.deferred_weight_bytes() == 0
+        else:
+            assert engine.deferred_weight_bytes() == 16
+            assert visits == [(owner, model.language_model), (owner, model.mtp)]
+            worker.submit(engine._ensure_vision_state).result()
+            assert visits[-1] == (owner, model.vision_tower)
+            assert engine.deferred_weight_bytes() == 0
+        assert worker.submit(lambda: model.vision_tower.value.tolist()).result() == [0, 1, 2, 3]

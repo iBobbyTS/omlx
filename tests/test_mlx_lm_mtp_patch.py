@@ -6817,6 +6817,58 @@ def test_coarse_draft_head_rescores_candidates_with_exact_weights(packed):
     assert key not in bg._COARSE_HEADS
 
 
+def test_prompt_draft_returns_original_vocab_ids_and_retains_uncommon_tokens():
+    def selected(ids):
+        values = mx.broadcast_to((ids == 156007)[:, None], (ids.size, 64))
+        return mx.quantize(values.astype(mx.bfloat16), group_size=64, bits=6)
+
+    head = SimpleNamespace(
+        group_size=64, bits=6, output_dims=248320, quantized_rows=selected
+    )
+    rows = bg._prompt_rows(head, [0, 1, 156007, 156007, 248044])
+    ids = rows[0].tolist()
+    assert ids.count(156007) == 1
+    assert 156008 in ids and 248044 in ids and 83001 not in ids
+    source = mx.ones((1, 1, 64), dtype=mx.bfloat16)
+    assert bg._prompt_draft(head, source, rows).tolist() == [156007]
+
+
+def test_qwen4_sampled_prefilter_keeps_the_original_six_bit_scores():
+    lang = SimpleNamespace(
+        args=SimpleNamespace(tie_word_embeddings=False),
+        lm_head=nn.QuantizedLinear(128, 1 << 16, bias=False, bits=6),
+        mtp=nn.Module(),
+        _omlx_prompt_drafts=True,
+    )
+
+    class Target:
+        def mtp_forward(self):
+            pass
+
+    Target.mtp_forward._omlx_lm_head_logits = True
+    model = Target()
+    vars(model).update(vars(lang))
+    # Constructing the projection on the first request must not consume a draw.
+    mx.random.seed(941)
+    scorer = bg._coarse_draft_head(model)
+    first = mx.random.uniform(shape=(16,))
+    mx.eval(first)
+    mx.random.seed(941)
+    again = bg._coarse_draft_head(model)
+    repeated = mx.random.uniform(shape=(16,))
+    assert scorer.coarse is again.coarse
+    assert mx.array_equal(first, repeated).item()
+    assert scorer.coarse.trainable_parameters() == {}
+    assert scorer.coarse.bits == 2
+    assert model.lm_head.bits == 6
+    h = mx.random.normal((1, 1, 128))
+    ids, lp = scorer.candidates(h)
+    full = model.lm_head(h[:, -1])
+    chosen = mx.take_along_axis(full, ids, axis=-1)
+    expected = chosen - mx.logsumexp(chosen, axis=-1, keepdims=True)
+    assert mx.allclose(lp, expected, atol=1e-4).item()
+
+
 def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():
     """A Qwen4 head owned by the root model scores its mixer output, not the chain streams."""
 
@@ -6977,3 +7029,120 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_prompt_drafts_shorten_uncertain_windows_without_changing_output(fixed):
+    class Draft(nn.Module):
+        def __call__(self, hidden, tokens, embed_tokens, cache):
+            strength = mx.where(tokens % 5 == 4, 0.1, 24.0)
+            choice = (tokens + 1) % 64
+            source = (mx.arange(64) == choice[..., None]) * strength[..., None]
+            return source.astype(mx.bfloat16), hidden
+
+    def selected(ids):
+        values = (ids[:, None] == mx.arange(64)).astype(mx.bfloat16)
+        return mx.quantize(values, group_size=64, bits=6)
+
+    model = CountingModel()
+    model._omlx_prompt_drafts = True
+    model._omlx_mtp_head_prenorm = True
+    model._omlx_mtp_depth_fixed = fixed
+    model._omlx_mtp_depth = 4
+    model.model.embed_tokens = None
+    model.mtp = Draft()
+    model.lm_head = SimpleNamespace(
+        group_size=64, bits=6, output_dims=16384, quantized_rows=selected
+    )
+    out, _ = generate(model, [[1, 2]], [14])
+    assert out[0] == list(range(3, 17))
+    widths = [shape[1] for shape, confirmed in model.calls if confirmed == 1]
+    assert widths == ([5, 5, 5] if fixed else [1, 5, 5, 5])
+
+
+def test_qwen4_adaptive_sampling_decides_before_drawing_a_proposal(monkeypatch):
+    model = CountingModel()
+    model._omlx_prompt_drafts = True
+    model._omlx_mtp_head_prenorm = True
+    model._omlx_mtp_depth = 4
+    model.lm_head = SimpleNamespace(output_dims=64)
+    draws = []
+    sample = bg._sample_candidates_fused
+
+    def hidden(streams, tokens, cache):
+        return tokens, streams
+
+    def candidates(tokens):
+        ids = (mx.arange(64)[None] + tokens[:, -1:] + 1) % 64
+        top = mx.where(tokens[:, -1:] % 5 == 4, 0.0, 40.0)
+        scores = (mx.arange(64) == 0) * top
+        return ids, scores - mx.logsumexp(scores, axis=-1, keepdims=True)
+
+    def record(sampler, probabilities, k):
+        draws.append(mx.max(probabilities).item())
+        return sample(sampler, probabilities, k)
+
+    head = SimpleNamespace(lang=model, hidden=hidden, candidates=candidates)
+    monkeypatch.setattr(bg, "_coarse_draft_head", lambda m: head)
+    monkeypatch.setattr(bg, "_sample_candidates_fused", record)
+    sampler = make_sampler(temp=0.6, top_k=20, top_p=0.95)
+    out, _ = generate(model, [[1, 2]], [14], samplers=[sampler])
+    assert out[0] == list(range(3, 17))
+    assert [shape[1] for shape, confirmed in model.calls if confirmed] == [1, 5, 5, 5]
+    assert draws and all(p == 0 for p in draws)
+
+
+@pytest.mark.parametrize("slots, limit", [(49, 5), (64, 7), (128, 15)])
+def test_qwen4_copies_keep_all_routes_within_resident_slots(slots, limit):
+    lang = SimpleNamespace(_omlx_mtp_row_exact_verify=True, _omlx_copy_room=limit)
+    model = SimpleNamespace(language_model=lang)
+    source = list(range(1000, 1200))
+    batch = SimpleNamespace(
+        model=model, tokens=[source + source[:100]], max_tokens=[1000], _num_tokens=[0]
+    )
+    state = SimpleNamespace(context_copy=None)
+    copied = bg._context_copy_drafts(batch, state, [])
+    assert copied == source[100 : 100 + min(7, limit)]
+    state.context_copy.observe(len(copied), len(copied))
+    batch.tokens[0] += copied
+    start = 100 + len(copied)
+    extended = bg._context_copy_drafts(batch, state, [])
+    assert extended == source[start : start + limit]
+    assert (len(extended) + 1) * 8 <= slots < (len(extended) + 2) * 8
+    batch.max_tokens = [4]
+    assert bg._context_copy_drafts(batch, state, []) == source[start : start + 3]
+
+
+def test_local_sampled_depth_does_not_leak_to_the_next_greedy_request(monkeypatch):
+    model = CountingModel()
+    model._omlx_mtp_depth = 7
+    model._omlx_mtp_sample_limit = 4
+    starts = []
+    prepare = bg._chain_next_drafts
+
+    def record(batch, state, *args, **kwargs):
+        if state.hist_offset == 0:
+            starts.append(state.depth)
+        return prepare(batch, state, *args, **kwargs)
+
+    monkeypatch.setattr(bg, "_chain_next_drafts", record)
+    sampler = make_sampler(temp=0.6, top_k=20, top_p=0.95)
+
+    def request(sampled, expected_depth):
+        starts.clear()
+        mx.random.seed(39)
+        output, _ = generate(
+            model, [[1, 2]], [12], samplers=[sampler] if sampled else None
+        )
+        assert output[0] == list(range(3, 15))
+        assert starts == [expected_depth]
+
+    request(True, 4)
+    request(False, 7)
+    request(True, 4)
+    assert model._omlx_mtp_depth == 7
+    model._omlx_mtp_depth_fixed = True
+    request(True, 7)
+    model._omlx_mtp_depth_fixed = False
+    model._omlx_mtp_depth = 3
+    request(True, 3)

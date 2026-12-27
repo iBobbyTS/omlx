@@ -15,6 +15,7 @@ import gc
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,7 +23,9 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
+    from mlx.utils import tree_flatten
     from mlx_lm.models.switch_layers import SwitchGLU
+    from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
 
     HAS_MLX = True
 except ImportError:
@@ -33,6 +36,7 @@ pytestmark = pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 if HAS_MLX:
     from omlx.custom_kernels.moe_staging import Staging
     from omlx.patches import moe_expert_offload as offload_module
+    from omlx.patches.qwen35_moe_gate_up import prefetch_resident_experts
     from omlx.patches.moe_expert_offload import (
         CheckpointExpertStore,
         OffloadSwitchGLU,
@@ -1456,7 +1460,6 @@ def test_qwen38_flash_next_routing_and_eviction(tmp_path, length, batch):
     """Exercise Qwen4-Exp's actual MoE block, including its shared expert."""
     import copy
     import json
-    from types import SimpleNamespace
 
     from omlx.patches.mlx_vlm_qwen4_exp_compat import (
         apply_mlx_vlm_qwen4_exp_compat_patch,
@@ -1534,6 +1537,76 @@ def test_mtp_resident_keeps_native_head_unwrapped(tmp_path, mtp_resident):
     assert isinstance(model.layers[0].experts.switch_glu, OffloadSwitchGLU)
     assert (model.mtp.layers[0].experts.switch_glu is head) is mtp_resident
     assert (priced > streamed) is mtp_resident
+
+
+def test_shared_qwen4_mtp_experts_require_matching_native_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(offload_module, "is_m4_max", lambda: True)
+    monkeypatch.setattr(offload_module, "_native", SimpleNamespace(read_stacked=None))
+    settings = SimpleNamespace(
+        mtp_enabled=True,
+        qwen4_ple_ssd_offload=True,
+        moe_expert_offload_resident_fraction=8 / 256,
+    )
+    config = {
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "num_hidden_layers": 40, "num_attention_heads": 16, "head_dim": 256,
+            "hidden_size": 2048, "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512, "vocab_size": 248320,
+            "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "num_experts": 256, "num_experts_per_tok": 8, "ple_layer_ids": [2],
+            "mtp_num_hidden_layers": 1,
+        },
+        "quantization": {
+            "mode": "affine", "bits": 4, "group_size": 64,
+            "language_model.lm_head": {"bits": 6},
+            "language_model.model.layers.0.linear_attn.in_proj_z": {"bits": 8},
+        },
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    assert offload_module.share_qwen4_mtp_experts(tmp_path, settings)
+    settings.moe_expert_offload_resident_fraction = 0.25
+    assert not offload_module.share_qwen4_mtp_experts(tmp_path, settings)
+    settings.moe_expert_offload_resident_fraction = 8 / 256
+    config["text_config"]["mtp_num_experts"] = 128
+    path.write_text(json.dumps(config))
+    assert not offload_module.share_qwen4_mtp_experts(tmp_path, settings)
+    config["text_config"]["mtp_num_experts"] = 256
+    config["quantization"]["mtp.layers.0.mlp.switch_mlp.up_proj"] = {"bits": 8}
+    path.write_text(json.dumps(config))
+    assert not offload_module.share_qwen4_mtp_experts(tmp_path, settings)
+
+
+def test_mtp_and_main_share_mapped_slots_without_changing_expert_outputs(tmp_path):
+    first, draft = (_make_glu(seed, e=256) for seed in (3, 7))
+    model = _MiniMoE([first])
+    model.mtp = _MiniMoE([draft])
+    _save_checkpoint(tmp_path, {
+        **_glu_tensors(first, "layers.0.experts.switch_glu"),
+        **_glu_tensors(draft, "mtp.layers.0.experts.switch_glu"),
+    })
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    wrapped = apply_moe_expert_offload(model, tmp_path, 8 / 256, shared_draft=True)
+    assert wrapped == 2
+    caches = moe_offload_caches(model)
+    shared = {}
+    for cache in caches:
+        cache.map_stacked_fields(shared)
+    assert len(shared) == 1
+    work = offload_module.VerifyWorkspace(caches, 128)
+    work.share_all(caches)
+    x = mx.random.normal((1, 2, D))
+    ids = mx.array([[[3, 205], [0, 3]]], dtype=mx.uint32)
+    trunk = model.layers[0].experts.switch_glu
+    head = model.mtp.layers[0].experts.switch_glu
+    results = [trunk(x, ids), head(-x, ids), trunk(-x, ids)]
+    expected = [first(x, ids), draft(-x, ids), first(-x, ids)]
+    for out, original in reversed(list(zip(results, expected))):
+        assert mx.array_equal(out, original).item()
+    assert all(c.resident is work.template and not c.slot_of for c in caches)
+    assert sum(c.misses for c in caches) == 9
 
 
 def _offloaded_switch(tmp_path, glu, fraction):
@@ -1688,3 +1761,92 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+def test_stacked_native_reads_preserve_slices_and_reject_aliasing(tmp_path):
+    source = tmp_path / "expert-columns"
+    data = np.random.default_rng(119).integers(0, 256, (9, 16, 32), dtype=np.uint8)
+    source.write_bytes(data.tobytes())
+    buffers = [np.zeros(8 * n, dtype=np.uint8) for n in (64, 64, 64, 32, 32, 32)]
+    with source.open("rb") as file:
+        specs = [(file.fileno(), i * 16 * 32, 32) for i in range(9)]
+        moves = [(15, 4), (0, 3), (7, 0)]
+        offload_module._native.read_stacked(specs, buffers, moves, 8, 16)
+        for expert, slot in moves:
+            for i in range(3):
+                gate_up = np.concatenate((data[i, expert], data[i + 3, expert]))
+                np.testing.assert_array_equal(buffers[i].reshape(8, 64)[slot], gate_up)
+                np.testing.assert_array_equal(buffers[i + 3].reshape(8, 32)[slot], data[i + 6, expert])
+        untouched = [a.copy() for a in buffers]
+        for bad in ([(1, 8)], [(16, 0)], [(2, 2), (3, 2)]):
+            with pytest.raises(ValueError):
+                offload_module._native.read_stacked(specs, buffers, bad, 8, 16)
+        with pytest.raises(ValueError, match="Overlapping"):
+            offload_module._native.read_stacked(specs, [buffers[1], *buffers[1:]], moves, 8, 16)
+        for actual, expected in zip(buffers, untouched, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+        specs[-1] = (file.fileno(), data.nbytes, 32)
+        with pytest.raises(RuntimeError, match="Expert slot read"):
+            offload_module._native.read_stacked(specs, buffers, moves, 8, 16)
+
+
+@pytest.mark.parametrize("failure", [None, "read", "processor", "layout"])
+def test_qwen4_prefetch_publishes_complete_fused_tables(tmp_path, monkeypatch, failure):
+    experts = [VLMSwitchGLU(D, INTER, E) for _ in range(2)]
+    for glu in experts:
+        glu.set_dtype(mx.bfloat16)
+        nn.quantize(glu, group_size=GROUP, bits=4)
+        glu.eval()
+    model = nn.Module()
+    model.language_model = nn.Module()
+    model.language_model.model = _MiniMoE(experts[:1])
+    model.mtp = _MiniMoE(experts[1:])
+    tensors = dict(tree_flatten(model.parameters()))
+    if failure == "layout":
+        tensors.pop("mtp.layers.0.experts.switch_glu.up_proj.biases")
+    _save_checkpoint(tmp_path, tensors)
+    for glu in experts:
+        for projection in (glu.gate_proj, glu.up_proj, glu.down_proj):
+            for key in ("weight", "scales", "biases"):
+                projection[key] = mx.zeros_like(projection[key])
+    owner = threading.get_ident()
+    reads = []
+    transfer = offload_module._native.read_stacked
+
+    def read(*args):
+        reads.append(threading.get_ident())
+        transfer(*args)
+        if failure == "read":
+            raise OSError("incomplete expert table")
+
+    monkeypatch.setattr(offload_module._native, "read_stacked", read)
+    if failure == "layout":
+        with prefetch_resident_experts(model, tmp_path) as active:
+            assert active is False
+        assert not reads
+        assert all("gate_up_proj" not in m for m in experts)
+        return
+    if failure:
+        message = "incomplete expert table" if failure == "read" else "processor failed"
+        with pytest.raises(OSError, match=message):
+            with prefetch_resident_experts(model, tmp_path) as active:
+                assert active is True
+                if failure == "processor":
+                    raise OSError("processor failed")
+        assert len(reads) == 2 and owner not in reads
+        assert all("gate_up_proj" not in m for m in experts)
+        assert all(not mx.any(m.down_proj.weight).item() for m in experts)
+        return
+    with prefetch_resident_experts(model, tmp_path):
+        assert all("gate_up_proj" not in m for m in experts)
+    assert len(reads) == 2 and owner not in reads
+    for root, glu in zip(("language_model.model", "mtp"), experts, strict=True):
+        prefix = f"{root}.layers.0.experts.switch_glu"
+        for name, value in _glu_tensors(glu, prefix).items():
+            assert mx.array_equal(value, tensors[name]).item()
+        for field in ("weight", "scales", "biases"):
+            expected = mx.concatenate(
+                [tensors[f"{prefix}.{proj}_proj.{field}"] for proj in ("gate", "up")],
+                axis=1,
+            )
+            assert mx.array_equal(glu.gate_up_proj[field], expected).item()

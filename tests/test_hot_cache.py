@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from omlx.cache.paged_cache import PagedCacheManager, compute_block_hash
 from omlx.cache.paged_ssd_cache import (
     PagedSSDBlockMetadata,
     PagedSSDCacheManager,
@@ -750,6 +751,91 @@ class TestHotCacheByteAccounting:
             mgr_a.close()
             mgr_b.close()
 
+    def test_full_cache_gives_a_long_root_one_turn_ahead_of_unused_short_roots(self, tmp_path):
+        _, size = self._make_raw_entry(tmp_path, b"measure")
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path,
+            max_size_bytes=1024**2,
+            hot_cache_only=True,
+            hot_cache_budget=SharedHotCacheBudget(3 * size),
+        )
+        mgr.short_root_tokens = 512
+
+        def store(block, count):
+            entry, _ = self._make_raw_entry(tmp_path, block)
+            metadata = entry["block_metadata"]
+            metadata.token_count = count
+            metadata.tail_terminal = True
+            mgr._hot_cache_put(block, entry)
+
+        try:
+            store(b"document", 5344)
+            store(b"code", 165)
+            store(b"follow", 115)
+            store(b"turn", 5396)
+            assert mgr._hot_cache_get(b"code") is None
+            assert mgr._hot_cache_get(b"document") is not None
+            assert mgr._hot_cache_get(b"follow") is not None
+            assert mgr._hot_cache_get(b"turn") is not None
+            store(b"other", 107)
+            assert mgr._hot_cache_get(b"document") is None
+            assert mgr.get_stats().hot_cache_size_bytes == 3 * size
+            assert mgr.clear_hot_cache() == 3
+        finally:
+            mgr.close()
+
+    def test_long_tail_cannot_displace_children_or_reused_short_prompts(self):
+        owner = object()
+        budget = SharedHotCacheBudget(5)
+        budget.put(owner, b"old", 1, root_tokens=512, short_root_tokens=512)
+        budget.put(owner, b"reused", 1, root_tokens=80, short_root_tokens=512)
+        budget.touch(owner, b"reused")
+        budget.put(owner, b"parent", 1, root_tokens=100, short_root_tokens=512)
+        budget.put(owner, b"child", 1, parent_hash=b"parent")
+        budget.put(owner, b"short", 1, root_tokens=120, short_root_tokens=512)
+        assert budget.put(owner, b"new", 1) == [(owner, b"short")]
+        assert budget.put(owner, b"next", 1) == [(owner, b"reused")]
+        assert budget.put(owner, b"last", 1) == [(owner, b"child")]
+
+    def test_resident_root_index_follows_the_payloads_after_many_turns(self, tmp_path):
+        _, size = self._make_raw_entry(tmp_path, b"measure")
+        data = PagedSSDCacheManager(
+            cache_dir=tmp_path,
+            max_size_bytes=1024**2,
+            hot_cache_only=True,
+            hot_cache_budget=SharedHotCacheBudget(40 * size),
+        )
+        data.short_root_tokens = 512
+        cache = PagedCacheManager(
+            block_size=8192, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        cache.set_paged_ssd_cache_manager(data)
+
+        def store(tokens):
+            block = compute_block_hash(None, tokens, model_name="test-model")
+            entry, _ = self._make_raw_entry(tmp_path, block)
+            entry["block_metadata"].token_count = len(tokens)
+            entry["block_metadata"].tail_terminal = True
+            data._hot_cache_put(block, entry)
+            cache.register_tail_block(None, block, len(tokens))
+            return block
+
+        try:
+            prompts = [[n] * 344 for n in range(20)]
+            roots = [store(p) for p in prompts]
+            for prompt, root in zip(prompts, roots, strict=True):
+                blocks, reused = cache.get_computed_blocks(prompt + [42])
+                assert reused == len(prompt)
+                assert blocks[0].block_hash == root
+                store(prompt + [42])
+            data._hot_cache_remove(roots[0])
+            store([91, 92])
+            assert cache.get_computed_blocks(prompts[0]) == ([], 0)
+            assert cache.get_computed_blocks(prompts[-1])[1] == 344
+            assert cache.get_computed_blocks(prompts[-1] + [42])[1] == 345
+        finally:
+            data.close()
+
     def test_shared_budget_evicts_chain_from_the_tail(self):
         budget, owner = SharedHotCacheBudget(3), object()
         for block, parent in ((b"a", None), (b"b", b"a"), (b"c", b"b")):
@@ -975,6 +1061,46 @@ class TestHotCacheWriteBack:
             ), "Evicted block should be written to SSD"
         finally:
             mgr.close()
+
+    def test_session_spill_keeps_only_useful_tails_on_disk(self, tmp_path):
+        folder = tmp_path / "session"
+        mgr = PagedSSDCacheManager(
+            cache_dir=folder,
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=2 * 8192 + 100,
+            session_prefix_cache=True,
+        )
+        saved = [
+            (b"root", 4096, None),
+            (b"small", 1023, None),
+            (b"first", 1200, b"root"),
+            (b"again", 1400, b"root"),
+            (b"other", 1400, b"second"),
+            (b"bigger", 2224, b"root"),
+            (b"independent", 1024, None),
+            (b"final", 20, None),
+        ]
+        try:
+            for key, length, parent in saved:
+                assert mgr.save_block(
+                    block_hash=key,
+                    cache_data=self._make_cache_data(),
+                    token_count=length,
+                    model_name="test",
+                    layer_cache_types=["KVCache"] * 2,
+                    parent_hash=parent,
+                    tail_terminal=length < 4096,
+                )
+                assert mgr.has_block(key)
+            assert not mgr.has_block(b"small")
+            assert not mgr.has_block(b"again")
+            assert mgr.has_block(b"first")
+        finally:
+            mgr.close()
+        expected = {b"root", b"first", b"other", b"bigger", b"independent"}
+        assert {file.stem for file in folder.rglob("*.safetensors")} == {
+            key.hex() for key in expected
+        }
 
     def test_close_flushes_hot_cache_to_ssd(self, tmp_path):
         """close() should flush all hot cache entries to SSD."""
@@ -1684,7 +1810,7 @@ class TestHotCacheWriteThrough:
         finally:
             mgr.close()
 
-    def test_write_through_ignored_in_hot_cache_only_mode(self, tmp_path):
+    def test_write_through_ignored_in_hot_cache_only_mode(self, tmp_path, caplog):
         """hot_cache_only means zero SSD I/O even with write-through set."""
         mgr = self._make_manager(
             tmp_path, name="only", write_through=True, hot_cache_only=True
@@ -1697,6 +1823,9 @@ class TestHotCacheWriteThrough:
             assert not (tmp_path / "only").exists()
         finally:
             mgr.close()
+        assert mgr._hot_cache_get(block_hash) is None
+        assert not (tmp_path / "only").exists()
+        assert "Failed to flush" not in caplog.text
 
     def test_clear_hot_cache_flushes_dirty_entries(self, tmp_path):
         """clear_hot_cache must flush dirty blocks to SSD, not drop the only

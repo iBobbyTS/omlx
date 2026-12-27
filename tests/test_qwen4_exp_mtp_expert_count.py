@@ -46,7 +46,8 @@ def test_mtp_module_uses_its_own_expert_counts(monkeypatch):
     captured = {}
 
     class FakeDecoderLayer:
-        def __init__(self, config, *, layer_idx):
+        def __init__(self, config, *, layer_idx, native_draft):
+            assert native_draft is True
             captured["num_experts"] = config.num_experts
             captured["num_experts_per_tok"] = config.num_experts_per_tok
             captured["layer_idx"] = layer_idx
@@ -74,7 +75,8 @@ def test_mtp_module_defaults_to_model_expert_counts(monkeypatch):
     captured = {}
 
     class FakeDecoderLayer:
-        def __init__(self, config, *, layer_idx):
+        def __init__(self, config, *, layer_idx, native_draft):
+            assert native_draft is True
             captured["num_experts"] = config.num_experts
             captured["num_experts_per_tok"] = config.num_experts_per_tok
 
@@ -100,7 +102,8 @@ def test_mtp_module_falls_back_per_missing_override(monkeypatch):
     captured = {}
 
     class FakeDecoderLayer:
-        def __init__(self, config, *, layer_idx):
+        def __init__(self, config, *, layer_idx, native_draft):
+            assert native_draft is True
             captured["num_experts"] = config.num_experts
             captured["num_experts_per_tok"] = config.num_experts_per_tok
 

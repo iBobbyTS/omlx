@@ -4267,6 +4267,36 @@ class TestMemorySettleBarrier:
         return pool
 
     @pytest.mark.asyncio
+    async def test_qwen4_settlement_keeps_admission_charge_until_resident_bytes_drop(
+        self, pool_with_loaded_model
+    ):
+        pool = pool_with_loaded_model
+        entry = pool._entries["model-a"]
+        entry.config_model_type = "qwen4_moe"
+        entry.engine = MagicMock(spec=VLMBatchedEngine)
+        entry.engine.stop = AsyncMock()
+        entry.engine.has_active_requests.return_value = False
+        entry.engine.deferred_weight_bytes.return_value = 1024**3
+        gib = 1024**3
+        active = iter([5 * gib, 4 * gib, 3 * gib])
+
+        def active_memory():
+            assert pool._current_model_memory == 5 * gib
+            return next(active)
+
+        with (
+            patch("omlx.engine_pool.mx") as mock_mx,
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+            patch("omlx.engine_pool.get_mlx_executor", return_value=None),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_mx.get_active_memory.side_effect = active_memory
+            await pool._unload_engine("model-a")
+
+        assert mock_mx.get_active_memory.call_count == 3
+        assert pool._current_model_memory == 0
+
+    @pytest.mark.asyncio
     async def test_settle_succeeds_first_round(self, pool_with_loaded_model):
         """Test that settle barrier passes on first round when memory is freed."""
         pool = pool_with_loaded_model

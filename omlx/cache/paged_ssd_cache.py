@@ -1636,6 +1636,8 @@ class _HotCacheBudgetEntry:
     size_bytes: int
     parent_hash: bytes | None = None
     rooted: bool = True
+    unused_short_root: bool = False
+    defer_once: bool = False
 
 
 class SharedHotCacheBudget:
@@ -1668,7 +1670,10 @@ class SharedHotCacheBudget:
     def touch(self, owner: Any, block_hash: bytes) -> None:
         """Mark an entry as recently used in the global LRU order."""
         with self._lock:
-            self._touch(self._key(owner, block_hash))
+            key = self._key(owner, block_hash)
+            self._touch(key)
+            if key in self._entries:
+                self._entries[key].unused_short_root = False
 
     def _touch(self, key: tuple[int, bytes]) -> None:
         entry = self._entries.get(key)
@@ -1794,6 +1799,9 @@ class SharedHotCacheBudget:
         block_hash: bytes,
         size_bytes: int,
         parent_hash: bytes | None = None,
+        *,
+        root_tokens: int = 0,
+        short_root_tokens: int = 0,
     ) -> list[tuple[Any, bytes]]:
         """Account an entry and return globally-evicted owners/block hashes."""
         victims: list[tuple[Any, bytes]] = []
@@ -1806,6 +1814,8 @@ class SharedHotCacheBudget:
                 block_hash=block_hash,
                 size_bytes=size_bytes,
                 parent_hash=parent_hash,
+                unused_short_root=0 < root_tokens < short_root_tokens,
+                defer_once=0 < short_root_tokens <= root_tokens,
             )
             self._children[key[0], parent_hash] += 1
             self._total_bytes += size_bytes
@@ -1816,6 +1826,24 @@ class SharedHotCacheBudget:
                 victim_key = self._oldest(set())
                 if victim_key == key and len(self._entries) == 1:
                     break
+                oldest = self._entries[victim_key]
+                if oldest.owner is owner and oldest.defer_once:
+                    # Removing a root with children would break the whole chain.
+                    cheaper = next(
+                        (
+                            k
+                            for k, entry in self._entries.items()
+                            if entry.owner is owner
+                            and entry.unused_short_root
+                            and k not in self._children
+                            and k != key
+                        ),
+                        None,
+                    )
+                    if cheaper is not None:
+                        oldest.defer_once = False
+                        self._entries.move_to_end(victim_key)
+                        victim_key = cheaper
                 victim = self._pop(victim_key)
                 victims.append((victim.owner, victim.block_hash))
 
@@ -1879,6 +1907,8 @@ class PagedSSDCacheManager(CacheManager):
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
         auto_size: bool = False,
+        *,
+        session_prefix_cache: bool = False,
     ):
         """
         Initialize the SSD cache manager.
@@ -1897,6 +1927,8 @@ class PagedSSDCacheManager(CacheManager):
                 AND enqueued for immediate SSD persistence. Combines RAM-speed
                 resume for recent sessions with SSD durability for all
                 sessions, at the cost of one background write per block.
+            session_prefix_cache: Keep small and near-duplicate terminal
+                states in memory only when using disposable write-back storage.
             hot_cache_budget: Optional process-wide hot cache budget shared
                 by all loaded model cache managers.
             expected_model_name: Current model name. Blocks saved for a
@@ -1951,6 +1983,7 @@ class PagedSSDCacheManager(CacheManager):
         # shared SSD budget as the main block index.
         self._gdn_sidecar_index = self._ssd_directory.gdn_sidecars
         self._hot_cache_only = hot_cache_only
+        self.session_prefix_cache = session_prefix_cache
         self._expected_model_name = expected_model_name
         self._expected_num_layers = expected_num_layers
         self._expected_block_size = expected_block_size
@@ -2025,6 +2058,7 @@ class PagedSSDCacheManager(CacheManager):
 
         # --- Hot cache (in-memory raw-bytes tier) ---
         self._hot_cache_budget = hot_cache_budget
+        self.short_root_tokens = 0
         self._hot_cache_max_bytes = (
             hot_cache_budget.max_bytes
             if hot_cache_budget is not None
@@ -2147,6 +2181,24 @@ class PagedSSDCacheManager(CacheManager):
             return self._hot_cache_budget.remaining_bytes
         return max(0, self._hot_cache_max_bytes - self._hot_cache_total_bytes)
 
+    def _keep_session_tail_in_memory(self, entry: dict) -> bool:
+        if not self.session_prefix_cache:
+            return False
+        meta = entry.get("block_metadata")
+        if meta is None or not meta.tail_terminal:
+            return False
+        minimum = 1024
+        if meta.token_count < minimum:
+            return True
+        if meta.parent_hash is None:
+            return False
+        # A matching parent only limits writes. Restore still checks the
+        # hash of every token in the requested tail.
+        return any(
+            parent == meta.parent_hash and length + minimum > meta.token_count
+            for parent, _, length in self.iter_tail_blocks()
+        )
+
     def _handle_hot_cache_eviction(self, block_hash: bytes, entry: dict) -> None:
         self._stats["hot_cache_evictions"] += 1
         if entry.get("staging"):
@@ -2157,7 +2209,8 @@ class PagedSSDCacheManager(CacheManager):
                 block_hash.hex()[:16],
             )
             return
-        self._enqueue_ssd_write(block_hash, entry)
+        if not self._keep_session_tail_in_memory(entry):
+            self._enqueue_ssd_write(block_hash, entry)
 
     def _hot_cache_put(self, block_hash: bytes, entry: dict) -> None:
         """Add entry to hot cache, evicting LRU entries if capacity exceeded.
@@ -2176,8 +2229,17 @@ class PagedSSDCacheManager(CacheManager):
                 self._hot_cache_total_bytes += entry_size
 
             metadata = entry.get("block_metadata")
+            parent = getattr(metadata, "parent_hash", None)
+            root_tokens = 0
+            if self.short_root_tokens and metadata and metadata.tail_terminal and parent is None:
+                root_tokens = metadata.token_count
             victims = self._hot_cache_budget.put(
-                self, block_hash, entry_size, getattr(metadata, "parent_hash", None)
+                self,
+                block_hash,
+                entry_size,
+                parent,
+                root_tokens=root_tokens,
+                short_root_tokens=self.short_root_tokens,
             )
             for owner, victim_hash in victims:
                 evicted = owner._hot_cache_remove(victim_hash, update_budget=False)
@@ -4769,6 +4831,19 @@ class PagedSSDCacheManager(CacheManager):
                 return True
         return False
 
+    def resident_root_hashes(self) -> set[bytes] | None:
+        """Snapshot the root tails covered by the in-memory prefix budget."""
+        if not self._hot_cache_only or not self.short_root_tokens:
+            return None
+        with self._hot_cache_lock:
+            return {
+                block
+                for block, entry in self._hot_cache.items()
+                if (meta := entry.get("block_metadata")) is not None
+                and meta.parent_hash is None
+                and meta.tail_terminal
+            }
+
     def iter_tail_blocks(self) -> list[tuple[bytes | None, bytes, int]]:
         """Return (parent_hash, block_hash, token_count) for indexed tail blocks."""
         return [
@@ -5692,7 +5767,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0
@@ -5705,7 +5780,7 @@ class PagedSSDCacheManager(CacheManager):
                         f"{len(entries_to_flush) - flushed - failed} remaining)"
                     )
                     break
-                if not entry.get("dirty", True):
+                if not entry.get("dirty", True) or self._keep_session_tail_in_memory(entry):
                     continue
                 # A file at the same hash may contain an older, incompatible
                 # payload. Only the dirty flag proves this entry is persisted.

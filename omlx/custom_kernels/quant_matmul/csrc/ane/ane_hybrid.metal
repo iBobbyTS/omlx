@@ -469,3 +469,26 @@ template <typename T>
 
 instantiate_ane_io(float16_t);
 instantiate_ane_io(bfloat16_t);
+
+// The tile is padded by one element to avoid bank conflicts on the transpose.
+template <typename In, typename Out>
+[[kernel]] void qwen4_ane_transpose(
+    const device In *src [[buffer(0)]], device Out *dst [[buffer(1)]],
+    constant uint &width [[buffer(2)]], constant uint &height [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint2 lane [[thread_position_in_threadgroup]]) {
+  threadgroup half tile[32][33];
+  const uint x = group.x * 32 + lane.x;
+  const uint y = group.y * 32 + lane.y;
+  for (uint i = 0; i < 32; i += 8) {
+    tile[lane.y + i][lane.x] = half(src[(y + i) * width + x]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = 0; i < 32; i += 8) {
+    dst[(group.x * 32 + lane.y + i) * height + group.y * 32 + lane.x] =
+        Out(tile[lane.x][lane.y + i]);
+  }
+}
+instantiate_kernel("qwen4_ane_to_bfloat16_t", qwen4_ane_transpose, float16_t, bfloat16_t);
+instantiate_kernel("qwen4_ane_from_bfloat16_t", qwen4_ane_transpose, bfloat16_t, float16_t);
+instantiate_kernel("qwen4_ane_half", qwen4_ane_transpose, float16_t, float16_t);

@@ -42,6 +42,8 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from omlx.utils.hardware import is_m4_max
+
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
@@ -995,15 +997,26 @@ def _qwen4_prefill(module, inputs, cache):
     from mlx_vlm.models.qwen3_5 import language as q35
 
     length = inputs.shape[1]
-    mixed_qkv = module.in_proj_qkv(inputs)
-    if getattr(module, "_omlx_ane_gdn_state", None) is not None:
-        from .qwen4_ane_z import project_qwen4_ane_z
+    dispatch = getattr(module, "_omlx_qwen4_ane", None)
+    expand = length == getattr(module, "_omlx_qwen4_expand_rows", None)
+    if expand:
+        from .qwen4_ane_prefill import expanded_projection
 
+        mixed_qkv = expanded_projection(module.in_proj_qkv, inputs)
+        z = expanded_projection(module.in_proj_z, inputs)
         b, a = module._project_gates(inputs)
-        z = project_qwen4_ane_z(module, inputs, mixed_qkv, b, a)
+    elif dispatch is not None and dispatch.matches(inputs):
+        mixed_qkv, z, b, a = dispatch.gdn_inputs(module, inputs)
     else:
-        z = module.in_proj_z(inputs)
-        b, a = module._project_gates(inputs)
+        mixed_qkv = module.in_proj_qkv(inputs)
+        if getattr(module, "_omlx_ane_gdn_state", None) is not None:
+            from .qwen4_ane_z import project_qwen4_ane_z
+
+            b, a = module._project_gates(inputs)
+            z = project_qwen4_ane_z(module, inputs, mixed_qkv, b, a)
+        else:
+            z = module.in_proj_z(inputs)
+            b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
         conv_state = mx.zeros((1, 3, module.conv_dim), dtype=inputs.dtype)
@@ -1064,6 +1077,10 @@ def _qwen4_prefill(module, inputs, cache):
     if not _QWEN4_PREFILL_ENGAGED_LOGGED:
         _QWEN4_PREFILL_ENGAGED_LOGGED = True
         logger.info("Qwen4 fused GDN prefill prework and norm-gate engaged")
+    if expand:
+        return expanded_projection(module.out_proj, flat)
+    if dispatch is not None and dispatch.matches(inputs) and dispatch.projects_output(length):
+        return dispatch.project(flat, [], output=True)
     return module.out_proj(flat)
 
 
@@ -1657,6 +1674,16 @@ _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3),
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 
 
+def _m4_gdn_tile(rows):
+    if rows in (4, 8, 16):
+        return 4, 4
+    if rows == 7:
+        return 2, 7
+    if rows == 9:
+        return 4, 3
+    return _qwen4_verify_in_tile(rows)
+
+
 def _qwen4_verify_in_tile(rows):
     return _QWEN4_VERIFY_IN_TILES.get(rows) or _qwen4_verify_in_geometry(rows)
 
@@ -1701,7 +1728,10 @@ def _build_qwen4_verify_plan(module):
             group_size,
             mode,
             dtype,
-            _qwen4_verify_in_tile,
+            _m4_gdn_tile if (
+                bits == 8 and group_size == 64 and module.hidden_size == 2048
+                and sum(rows) == 12352 and is_m4_max()
+            ) else _qwen4_verify_in_tile,
             unrolled=True,
         )
         out_rows = rows_qmv(

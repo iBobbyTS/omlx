@@ -33,6 +33,8 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.utils.hardware import is_m4_max
+from omlx.patches.qwen35_moe_routed_decode import offload_check_resolve, offload_check_scope
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -59,7 +61,7 @@ from .qsa_fast import (
     masked_decode_sdpa,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused
+from . import attn_fused, hc_fused, qsa_blocks, qsa_partition
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +235,7 @@ class _QSAIndexerCache:
     """
 
     index_step = 8192
+    _index_reserved_tokens = 0  # from_state bypasses __init__
 
     def _init_indexer_cache(self):
         self._index_keys = None
@@ -493,9 +496,32 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     step = 8192
     geometric_growth = True
 
-    def __init__(self):
+    # from_state restores tensor contents without calling __init__.
+    _compact_prompts = False
+    _compact_history = False
+    _reply_space = 0
+
+    def __init__(self, *, compact_prompts=False, compact_history=False):
         super().__init__()
         self._init_indexer_cache()
+        self._compact_prompts = compact_prompts
+        self._compact_history = compact_history
+
+    def reserve_index_capacity(self, tokens: int) -> None:
+        """Leave 1024 reply rows for short or memory-limited text requests."""
+        super().reserve_index_capacity(tokens)
+        if not self._compact_prompts:
+            return
+        self.step = type(self).step
+        self.index_step = type(self).index_step
+        self._reply_space = 0
+        if tokens > 0 and (tokens <= self.step or self._compact_history):
+            self._reply_space = self.index_step = 1024
+            self._index_reserved_tokens += self._reply_space
+            if tokens <= self.step:
+                self.step = self._reserved_capacity(tokens)
+            # Longer prompts reserve K/V once their first chunk provides the
+            # shapes. Keep the original growth step for replies past this room.
 
     @property
     def state(self):
@@ -510,6 +536,8 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     @state.setter
     def state(self, value):
+        if self._compact_prompts:
+            self.reserve_index_capacity(0)
         self.keys, self.values, index_keys, index_position_ids = value
         self.offset = 0 if self.keys is None else self.keys.shape[2]
         self._geometric_capacity_managed = False
@@ -606,9 +634,8 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
 
     def _reserved_capacity(self, tokens: int) -> int:
-        # One spare step keeps a short reply from copying the K/V buffers
-        # right after prefill.
-        return (-(-int(tokens) // self.step) + 1) * self.step
+        alignment = min(KVCache.step, self.step)
+        return -(-int(tokens) // alignment) * alignment + (self._reply_space or self.step)
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
@@ -1465,6 +1492,13 @@ def _fused_tile(rows: int) -> tuple[int, int, bool]:
     take the unrolled tile inside ``unrolled_tile_ok``."""
     if rows == 1:
         return 1, 2, False
+    if is_m4_max():
+        if rows in (4, 8, 16):
+            return 4, 4, True
+        if rows == 3:
+            return 3, 4, True
+        if rows == 5:
+            return 5, 2, True
     return (2, 4, True) if rows % 2 == 0 else (1, 4, True)
 
 
@@ -1881,8 +1915,15 @@ class Qwen4ExpQSAIndexer(nn.Module):
 
 
 class Qwen4ExpAttention(Qwen3_5Attention):
-    def __init__(self, config: TextConfig):
+    def __init__(
+        self, config: TextConfig, *, layer_idx: int = 0, native_draft: bool = False
+    ):
         super().__init__(config)
+        # Only the embedded draft head changes one-token attention arithmetic.
+        self._draft_blocks = native_draft and config.hidden_size == 2048
+        self._register_prefill = self._draft_blocks or (
+            config.hidden_size == 2048 and config.num_hidden_layers == 40 and layer_idx >= 16
+        )
         self.q_norm = Qwen4ExpRMSNorm(
             self.head_dim, eps=config.rms_norm_eps, cache_scale=True
         )
@@ -1968,11 +2009,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # stay on the official path.  The gathered arm cannot safely discover
         # that mismatch after it has appended the new main K/V row.
         if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
+            keys, positions = cache.index_keys, cache.index_position_ids
             if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
+                keys is None
+                or positions is None
+                or keys.shape[1] != cache.offset
+                or positions.shape[-1] != cache.offset
             ):
                 return False
 
@@ -2025,20 +2067,29 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Project once, append both caches, and attend only to selected K/V."""
 
         batch, length, _ = x.shape
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else tuple(
-                projection(x) for projection in (self.q_proj, self.k_proj, self.v_proj)
+        dispatch = getattr(self, "_omlx_qwen4_ane", None)
+        early = not target_verify and dispatch is not None and dispatch.matches(x)
+        prepared_blocks = None
+        if target_verify:
+            q_proj_output, keys, values = _target_verify_linears(
+                (self.q_proj, self.k_proj, self.v_proj), x
             )
-        )
+        elif not early:
+            if length == getattr(self, "_omlx_qwen4_expand_rows", None):
+                from omlx.patches.qwen4_ane_prefill import expanded_projection
+
+                q_proj_output = expanded_projection(self.q_proj, x)
+            else:
+                q_proj_output = self.q_proj(x)
+            keys, values = self.k_proj(x), self.v_proj(x)
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, keys, values, cache, rotary_position_ids, None, None
-        )
+        if not early:
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output, keys, values, cache, rotary_position_ids, None, None
+            )
 
         projected = (
             _target_verify_linear(self.indexer.index_qk_proj, x)
@@ -2075,6 +2126,28 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         dense_rows = min(length, max(0, dense_rows - past_len))
         if length - dense_rows == 1:
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
+        if early:
+            from .qsa_fast import _native_causal_query_chunk, select_index_blocks
+
+            keys, values = self.k_proj(x), self.v_proj(x)
+            independent = [keys, values, index_queries, pooled_index_keys]
+            if length - dense_rows <= _native_causal_query_chunk(past_len + length):
+                ratio = self.indexer.compress_ratio
+                offset = past_len + dense_rows
+                visible = offset + 1 + mx.arange(length - dense_rows, dtype=mx.int32)
+                prepared_blocks = select_index_blocks(
+                    index_queries[:, dense_rows:],
+                    pooled_index_keys,
+                    ratio,
+                    self.indexer.token_budget // ratio,
+                    offset,
+                    visible[None] // ratio,
+                )
+                independent.append(prepared_blocks)
+            q_proj_output = dispatch.project(x, independent)
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output, keys, values, cache, rotary_position_ids, None, None
+            )
         outputs = []
         if dense_rows:
             outputs.append(
@@ -2104,6 +2177,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     index_key_norm=self.indexer.k_layernorm,
                     apply_index_rope=self.indexer._apply_rope,
                     pooled_index_keys=pooled_index_keys,
+                    prepared_blocks=prepared_blocks,
+                    register_prefill=self._register_prefill,
                 )
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
@@ -2123,24 +2198,39 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Append one token and attend only to QSA-selected cached K/V rows."""
 
         batch, length, _ = x.shape
-        q_proj_output, new_keys, new_values = (
-            self.q_proj(x),
-            self.k_proj(x),
-            self.v_proj(x),
-        )
         past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len
+        direct = (
+            self._draft_blocks
+            and self.num_attention_heads == 16
+            and self.num_key_value_heads == 2
+            and self.head_dim == 256
+            and self.indexer.n_heads == 4
+            and self.indexer.head_dim == 128
+            and self.indexer.block_topk == 512
+            and self.indexer.compress_ratio == 4
+            and x.dtype == cache._index_keys.dtype == mx.bfloat16
+            and is_m4_max()
         )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
-        )
-
-        projected = self.indexer.index_qk_proj(x).reshape(
-            batch,
-            length,
-            self.indexer.n_heads + self.indexer.kv_heads,
-            self.indexer.head_dim,
+        fused = direct and self._fused_projections_ready(x, position_ids)
+        if fused:
+            q_out, projected, v_out, queries, new_keys, text_position_ids = self._fused_prologue(
+                x, past_len, position_ids
+            )
+            new_values = v_out.reshape(batch, length, self.num_key_value_heads, -1)
+            keys, values = cache.update_and_fetch(new_keys, new_values.transpose(0, 2, 1, 3))
+            gate = q_out.reshape(batch, length, self.num_attention_heads, 2, -1)[:, :, :, 1]
+            gate = gate.reshape(batch, length, -1)
+        else:
+            q_proj_output, new_keys, new_values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            text_position_ids, rotary_position_ids = _split_text_mrope_positions(
+                position_ids, batch, length, past_len
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output, new_keys, new_values, cache, rotary_position_ids, None, None
+            )
+            projected = self.indexer.index_qk_proj(x)
+        projected = projected.reshape(
+            batch, length, self.indexer.n_heads + self.indexer.kv_heads, self.indexer.head_dim
         )
         index_queries = self.indexer.q_layernorm(
             projected[:, :, : self.indexer.n_heads]
@@ -2153,26 +2243,28 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.indexer._apply_rope,
             cache_tag=self.indexer,
         )
-        index_queries = self.indexer._apply_rope(
-            index_queries,
-            text_position_ids,
-        ).transpose(0, 2, 1, 3)
-
-        output = contiguous_causal_gathered_qsa_decode(
-            queries,
-            keys,
-            values,
-            index_queries,
-            pooled_index_keys,
-            num_query_heads=self.num_attention_heads,
-            num_key_value_heads=self.num_key_value_heads,
-            head_dim=self.head_dim,
-            indexer_head_dim=self.indexer.head_dim,
-            compress_ratio=self.indexer.compress_ratio,
-            token_budget=self.indexer.token_budget,
-        )
-        output = output.reshape(batch, length, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        index_queries = self.indexer._apply_rope(index_queries, text_position_ids)
+        if direct:
+            selected = qsa_partition.select_blocks(index_queries, pooled_index_keys, past_len)
+            output = qsa_blocks.attend_blocks(
+                queries, keys, values, selected, past_len, self.scale
+            )
+        else:
+            output = contiguous_causal_gathered_qsa_decode(
+                queries,
+                keys,
+                values,
+                index_queries.transpose(0, 2, 1, 3),
+                pooled_index_keys,
+                num_query_heads=self.num_attention_heads,
+                num_key_value_heads=self.num_key_value_heads,
+                head_dim=self.head_dim,
+                indexer_head_dim=self.indexer.head_dim,
+                compress_ratio=self.indexer.compress_ratio,
+                token_budget=self.indexer.token_budget,
+            )
+        output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+        return self._fused_output(output, length) if fused else self.o_proj(output)
 
     def _row_exact_gathered_verify_eligible(
         self,
@@ -2380,15 +2472,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
         index_queries = indexer._apply_rope(index_queries, index_positions)
-        pooled_keys = mx.expand_dims(
-            cache.pooled_indexer_keys(
-                indexer.compress_ratio,
-                indexer.k_layernorm,
-                indexer._apply_rope,
-                cache_tag=indexer,
-            ),
-            axis=1,
-        ).astype(mx.float32)
+        pooled = cache.pooled_indexer_keys(
+            indexer.compress_ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
 
         if fused:
             values = v_out.reshape(batch, length, self.num_key_value_heads, -1).transpose(
@@ -2407,33 +2496,52 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             gate = mx.sigmoid(gate)
 
-        outputs = []
-        for row in range(length):
-            key_tokens = past_len + row + 1
-            blocks = key_tokens // indexer.compress_ratio
-            # A contiguous one-row FP32 query, as the serial step builds it: a
-            # strided row view takes another matmul kernel (other FP32 sums).
-            scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
-                :, :, :blocks
-            ].transpose(0, 1, 3, 2)
-            row_mask = indexer.aligned_row_mask(scores, key_tokens)
-            row_queries = queries[:, :, row : row + 1]
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
-            output = masked_decode_sdpa(
-                row_queries, row_keys, row_values, row_mask, self.scale
-            )
-            if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    row_queries,
-                    row_keys,
-                    row_values,
-                    cache=cache,
-                    scale=self.scale,
-                    mask=row_mask,
+        parts = qsa_partition.partitions(past_len, length)
+        if (
+            parts is not None
+            and is_m4_max()
+            and self.num_attention_heads == 16
+            and self.num_key_value_heads == 2
+            and self.head_dim == 256
+            and indexer.n_heads == 4
+            and indexer.head_dim == 128
+            and indexer.block_topk == 512
+            and indexer.compress_ratio == 4
+            and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
+            and pooled.dtype == index_queries.dtype == mx.bfloat16
+        ):
+            mask = qsa_partition.packed_mask(index_queries, pooled, past_len, parts)
+            output = qsa_partition.attend(queries, keys, values, mask, self.scale, parts)
+            output = output.transpose(0, 2, 1, 3)
+        else:
+            pooled_keys = mx.expand_dims(pooled, axis=1).astype(mx.float32)
+            outputs = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                blocks = key_tokens // indexer.compress_ratio
+                # A contiguous one-row FP32 query, as the serial step builds it: a
+                # strided row view takes another matmul kernel (other FP32 sums).
+                scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
+                    :, :, :blocks
+                ].transpose(0, 1, 3, 2)
+                row_mask = indexer.aligned_row_mask(scores, key_tokens)
+                row_queries = queries[:, :, row : row + 1]
+                row_keys = keys[..., :key_tokens, :]
+                row_values = values[..., :key_tokens, :]
+                output = masked_decode_sdpa(
+                    row_queries, row_keys, row_values, row_mask, self.scale
                 )
-            outputs.append(output)
-        output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
+                if output is None:
+                    output = q35_language.scaled_dot_product_attention(
+                        row_queries,
+                        row_keys,
+                        row_values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask=row_mask,
+                    )
+                outputs.append(output)
+            output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
         output = output.reshape(batch, length, -1) * gate
         if fused:
             return self._fused_output(output, length)
@@ -3515,10 +3623,11 @@ class _SafeTensorMMap:
             entry = self._header[key]
             start, end = entry["data_offsets"]
             row_bytes = (end - start) // entry["shape"][0]
-            offsets = self._data_start + start + np.asarray(rows, np.int64) * row_bytes
-            pages = offsets // _PLE_PAGE_SIZE * _PLE_PAGE_SIZE
-            for page, row_end in zip(pages.tolist(), (offsets + row_bytes).tolist()):
-                self._mapping.madvise(mmap.MADV_WILLNEED, page, row_end - page)
+            origin = self._data_start + start
+            for row in np.asarray(rows, np.int64).tolist():
+                offset = origin + row * row_bytes
+                page = offset - offset % _PLE_PAGE_SIZE
+                self._mapping.madvise(mmap.MADV_WILLNEED, page, offset + row_bytes - page)
 
     def _prefetch_missing_pages(self, row_indices, base_offset, row_bytes) -> bool:
         """Prefetch unmarked pages; return whether all were already marked."""
@@ -3606,6 +3715,28 @@ class _SafeTensorMMap:
                 self._close_resources()
 
 
+class _MappedTokens(nn.Module):
+    names = tuple(
+        "language_model.model.embed_tokens." + k for k in ("weight", "scales", "biases")
+    )
+
+    def __init__(self, reader):
+        super().__init__()
+        self.reader = reader
+        self.num_embeddings, width = reader.tensor_shape(self.names[0])
+        self.dims = width * 4
+
+    def __call__(self, indices):
+        ids = np.asarray(indices).reshape(-1)
+        if np.any(ids < 0) or np.any(ids >= self.num_embeddings):
+            raise IndexError("Invalid Qwen4 input token")
+        packed, scales, biases = (self.reader.rows(key, ids) for key in self.names)
+        vectors = mx.dequantize(
+            packed, scales=scales, biases=biases, group_size=64, bits=8, mode="affine"
+        )
+        return vectors.reshape(*indices.shape, self.dims)
+
+
 class DiskBackedShardedEmbedding(nn.Module):
     """The 128-way dense or oQ-affine PLE table, gathered from SSD mmap."""
 
@@ -3632,6 +3763,7 @@ class DiskBackedShardedEmbedding(nn.Module):
         self.last_prefetch_hit = False
         self._pending: dict[bytes, tuple] = {}
         self._prefetch_lock = Lock()
+        self._mapped_rows = None
         self._prefetch_closed = False
         self._prefetch_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="ple-prefetch"
@@ -3790,6 +3922,16 @@ class DiskBackedShardedEmbedding(nn.Module):
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
+        if self._mapped_rows is not None:
+            ids, inverse = np.unique(host, return_inverse=True)
+            packed = np.empty((ids.size, 80), dtype=np.uint8)
+            self._mapped_rows.read_prefill(ids, packed)
+            rows = packed[inverse]
+            return {
+                0: np.ascontiguousarray(rows[:, :64]).view(np.uint32),
+                1: np.ascontiguousarray(rows[:, 64:72]).view(np.uint16),
+                2: np.ascontiguousarray(rows[:, 72:]).view(np.uint16),
+            }
         shard, local, touched, specs, families, _, _, _ = plan
         slices = []
         for shard_index, spec in zip(touched, specs):
@@ -3934,6 +4076,69 @@ class DiskBackedShardedEmbedding(nn.Module):
             result = result.at[mx.array(positions, dtype=mx.int32)].add(values)
         return result.reshape(*shape, self.dims)
 
+    def map_input_tokens(self, language) -> int:
+        """Map an untied affine table and return the resident bytes it replaces."""
+        embedding = language.model.embed_tokens
+        if (
+            language.args.tie_word_embeddings
+            or type(embedding) is not nn.QuantizedEmbedding
+            or (embedding.mode, embedding.bits, embedding.group_size) != ("affine", 8, 64)
+            or tuple(embedding.weight.shape) != (248320, 512)
+        ):
+            return 0
+        for reader in self._readers.values():
+            if not all(key in reader._header for key in _MappedTokens.names):
+                continue
+            for key, width, dtype in zip(
+                _MappedTokens.names, (512, 32, 32), ("U32", "BF16", "BF16"), strict=True
+            ):
+                if reader.tensor_shape(key) != (248320, width) or reader.tensor_dtype(key) != dtype:
+                    return 0
+            language.model.embed_tokens = _MappedTokens(reader)
+            return sum(embedding[k].nbytes for k in ("weight", "scales", "biases"))
+        return 0
+
+    def prepare_cpu(self, ple):
+        """Pin read-only mappings for prefill workers and the MLX CPU stream."""
+        from omlx.custom_kernels.quant_matmul import ane
+
+        self._require_owner()
+        if (
+            len(set(self.shard_sizes)) != 1
+            or ple.context_len != 2
+            or ple.heads_per_ngram != 8
+        ):
+            raise ValueError("Incompatible PLE sharding")
+        maps = list(self._readers.values())
+        layout = []
+        for i, size in enumerate(self.shard_sizes):
+            spec = self._shard_specs[i]
+            if spec[3:] != (4, 32) or self.dims != 128:
+                raise ValueError("Unexpected PLE projection geometry")
+            entry = []
+            for k, dtype, width in zip(
+                spec[:3], ("U32", "BF16", "BF16"), (64, 8, 8), strict=True
+            ):
+                reader = self._tensor_readers[k]
+                start, end = reader._header[k]["data_offsets"]
+                if reader.tensor_dtype(k) != dtype or end - start != size * width:
+                    raise ValueError("Unexpected PLE file layout")
+                entry.extend([maps.index(reader), reader._data_start + start])
+            layout.append(entry)
+        offsets = [r[0] for r in ple._head_row_ranges] + [ple._head_row_ranges[-1][1]]
+        self._mapped_rows = ane._ext.MappedPleRows(
+            [r._mapping for r in maps], layout, self.shard_sizes[0], ple.eos_token_id,
+            ple.layer_multipliers.tolist(), offsets,
+        )
+
+    def read_cpu(self, history):
+        """Schedule packed rows using the two-token history and the current window."""
+        self._require_owner()
+        with self._prefetch_lock:
+            if self._prefetch_closed:
+                raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
+            return self._mapped_rows.read(history)
+
     def close(self):
         if os.getpid() != self._owner_pid:
             # No inherited Future.cancel/result, executor shutdown, or instance
@@ -3941,6 +4146,8 @@ class DiskBackedShardedEmbedding(nn.Module):
             with _PLE_RESOURCE_LOCK:
                 self._prefetch_closed = True
                 self._pending.clear()
+                if self._mapped_rows is not None:
+                    self._mapped_rows.close()
                 for reader in self._readers.values():
                     reader._close_resources()
                 self._readers.clear()
@@ -3954,6 +4161,8 @@ class DiskBackedShardedEmbedding(nn.Module):
                 # module resource lock while waiting for a worker or row read.
                 self._prefetch_executor.shutdown(wait=True, cancel_futures=True)
                 self._pending.clear()
+            if self._mapped_rows is not None:
+                self._mapped_rows.close()
             for reader in self._readers.values():
                 reader.close()
             self._readers.clear()
@@ -4587,15 +4796,26 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         history = mx.concatenate([previous_context.astype(mx.int64), next_ids], axis=-1)
         prefetch(self._ngram_indices(history, next_ids.shape[1]))
 
-    def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        input_ids = input_ids.astype(mx.int64)
-        previous_context = self._previous_context(input_ids, cache)
+    def prepare_rows(self, input_ids, cache):
+        """Start a read without advancing the cache until the PLE layer consumes it."""
+        previous = self._previous_context(input_ids, cache)
+        history = mx.concatenate([previous, input_ids.astype(mx.int64)], axis=-1)
+        return history, self.ngram_embedding.read_cpu(history)
 
-        token_history = mx.concatenate([previous_context, input_ids], axis=-1)
+    def __call__(self, input_ids: mx.array, cache: ArraysCache | None, prepared=None):
+        if prepared is None:
+            previous = self._previous_context(input_ids, cache)
+            token_history = mx.concatenate([previous, input_ids.astype(mx.int64)], axis=-1)
+            ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
+        else:
+            token_history, packed = prepared
         if cache is not None:
             cache.update_window(3, token_history, self.context_len)
 
-        ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
+        if prepared is not None:
+            values = mx.dequantize(*packed, bits=4, group_size=32, mode="affine")
+            scale = self.ngram_embedding.weight_scale
+            return (values.astype(scale.dtype) * scale).reshape(*input_ids.shape, -1)
         if type(self.ngram_embedding) is ShardedEmbedding:
             embeddings = self.ngram_embedding(ngram_ids, self._head_row_ranges)
         else:
@@ -4751,6 +4971,7 @@ class Qwen4ExpPLELayer(nn.Module):
         cache: Optional[ArraysCache],
         mask: Optional[mx.array],
         target_verify: bool = False,
+        prepared=None,
     ):
         capture_speculative_state = target_verify and input_ids.shape[1] > 1
         if cache is not None:
@@ -4761,7 +4982,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 input_ids.astype(mx.int64), cache
             )
         # Any other table dtype would promote the residual stream to fp32.
-        embeddings = self.ple_embedding(input_ids, cache).astype(hidden_states.dtype)
+        embeddings = self.ple_embedding(input_ids, cache, prepared).astype(hidden_states.dtype)
         keys = self.norm_key(
             (
                 _target_verify_linear(self.key_proj, embeddings)
@@ -4804,13 +5025,15 @@ def _hc_write(hyper_input, branch, weights):
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
-    def __init__(self, config: TextConfig, layer_idx: int):
+    def __init__(self, config: TextConfig, layer_idx: int, *, native_draft: bool = False):
         super().__init__()
         self.is_linear = config.layer_types[layer_idx] == "linear_attention"
         if self.is_linear:
             self.linear_attn = Qwen4ExpGatedDeltaNet(config)
         else:
-            self.self_attn = Qwen4ExpAttention(config)
+            self.self_attn = Qwen4ExpAttention(
+                config, layer_idx=layer_idx, native_draft=native_draft
+            )
         self.mlp = Qwen3_5MoeSparseMoeBlock(config)
         ple_index = (
             config.ple_layer_ids.index(layer_idx + 1)
@@ -4833,6 +5056,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         target_verify: bool = False,
         write=None,
         defer_write: bool = False,
+        prepared=None,
     ):
         """``write`` is the previous layer's pending (branch, gate) residual
         write onto ``hidden_states``. ``defer_write`` returns this layer's own
@@ -4850,6 +5074,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 cache,
                 mask,
                 target_verify=target_verify,
+                prepared=prepared,
             )
 
         mixed, hyper_input, injection_weights = self["attn_hyper_connection"](
@@ -4944,37 +5169,50 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
+        prepared = None
+        ple_index = getattr(self, "_omlx_ple_index", None)
+        if (
+            ple_index is not None
+            and inputs is not None
+            and inputs.shape[0] == 1
+            and 1 <= inputs.shape[1] <= 8
+        ):
+            embedding = self.layers[ple_index].ple.ple_embedding
+            prepared = embedding.prepare_rows(inputs, cache[ple_index])
         write = None
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+        with offload_check_scope(prefill=not target_verify):
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    prepared=prepared,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    offload_check_resolve()
+                    mx.async_eval(hidden_states, *(write or ()))
+                if hidden_sink is not None and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
 
         mixed = None
         if write is not None:
@@ -5053,7 +5291,7 @@ class Qwen4ExpMTPModule(nn.Module):
             full_attention_interval=1,
             ple_layer_ids=[],
         )
-        self.layers = [Qwen4ExpDecoderLayer(layer_config, layer_idx=0)]
+        self.layers = [Qwen4ExpDecoderLayer(layer_config, layer_idx=0, native_draft=True)]
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(
             layer_config,
             use_combine=False,
@@ -5300,11 +5538,15 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_cache(self):
         caches = []
+        compact = getattr(self, "_omlx_compact_qsa", False)
+        compact_history = bool(getattr(self, "_omlx_expert_prefill_step", 0))
         for layer in self.layers:
             if layer.is_linear:
                 caches.append(ArraysCache(size=4 if "ple" in layer else 2))
             else:
-                caches.append(QSAKVCache())
+                caches.append(
+                    QSAKVCache(compact_prompts=compact, compact_history=compact_history)
+                )
         return caches
 
     @staticmethod

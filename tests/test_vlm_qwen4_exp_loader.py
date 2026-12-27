@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ pytest.importorskip("mlx.core")
 from omlx.engine import vlm as vlm_module
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.exceptions import InvalidRequestError
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
 
@@ -156,7 +158,11 @@ def test_qwen4_exp_loader_enables_adaptive_depth_three_lightning_mtp(tmp_path):
     assert is_mtp_active() is False
 
 
-def test_qwen4_exp_loader_uses_explicit_ple_ssd_offload_setting(tmp_path):
+def test_qwen4_exp_loader_uses_explicit_ple_ssd_offload_setting(tmp_path, monkeypatch):
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
     (tmp_path / "config.json").write_text(
         json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
     )

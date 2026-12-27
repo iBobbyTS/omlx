@@ -1644,6 +1644,67 @@ def test_external_prefill_announces_the_next_chunk_to_the_model():
     assert model.seen == [([10, 11, 12, 13], []), ([14, 15, 16, 17], [10, 11, 12, 13]), ([18, 19], [14, 15, 16, 17])]
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_ple_prefetch_matches_shared_and_generation_prompt_stops(chunked):
+    model = _RecordingModel("vlm")
+    announced = []
+
+    def prefetch(ids, current):
+        announced.append(ids.tolist()[0])
+
+    model.prefetch_ple = prefetch
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=8, paged_cache_block_size=0, chunked_prefill=chunked
+        ),
+    )
+    req = _make_request("lookahead-with-stops", n_tokens=15)
+    with patch("omlx.scheduler._sync_and_clear_cache"):
+        if chunked:
+            state = _make_prefill_state(scheduler, req, n_remaining=14)
+            state.tokens_remaining = mx.arange(14, dtype=mx.int32)[None]
+            state.system_at, state.tail_at = 3, 9
+            while not scheduler._step_prefill_chunk(state):
+                pass
+        else:
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            with (
+                patch.object(scheduler, "_prefill_system_stop", return_value=3),
+                patch.object(scheduler, "_prefill_tail_plan", return_value=(9, False)),
+            ):
+                scheduler._do_external_prefill(req, req.prompt_token_ids, cache)
+    assert model.chunk_lengths == [3, 6, 5]
+    assert announced == [list(range(3)), list(range(3, 9)), list(range(9, 14))]
+
+
+def test_first_ple_prefetch_uses_the_restored_prefix_for_ngram_history():
+    model = _RecordingModel("vlm")
+    calls = []
+
+    def prefetch(ids, current):
+        calls.append((ids[0].tolist(), current[0, -2:].tolist()))
+
+    model.prefetch_ple = prefetch
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model, tokenizer=tokenizer,
+        config=SchedulerConfig(prefill_step_size=8, paged_cache_block_size=0),
+    )
+    req = _make_request("cached-ple", n_tokens=12)
+    req.cached_tokens = 7
+    with patch("omlx.scheduler._sync_and_clear_cache"):
+        scheduler._do_external_prefill(
+            req, req.prompt_token_ids[7:], [SimpleNamespace(state=mx.array([0]))]
+        )
+    assert calls == [([7, 8, 9, 10], [5, 6])]
+    assert model.chunk_lengths == [4]
+
+
 def test_external_prefill_announces_engram_next_chunk_to_the_model():
     """Engram lookahead is told every chunk's successor, and the final chunk
     still gets an empty successor so its carry can be activated."""

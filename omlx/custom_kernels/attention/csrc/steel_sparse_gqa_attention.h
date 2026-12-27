@@ -41,9 +41,9 @@ struct Qwen4SparseDivOp {
 // Exact Qwen4 QSA main attention over query-specific selected four-token
 // blocks.
 //
-// One threadgroup owns one (query row, KV head). Qwen's 12 query heads per
-// KV head are padded to one 16-row Steel MMA tile, letting both main GQA groups
-// reuse each randomly addressed K/V tile without materializing the enormous
+// One threadgroup owns one (query row, KV head). Eight heads fill one
+// SIMD group. Twelve heads use two groups sharing a K/V tile.
+// Both layouts avoid materializing the enormous
 // [query, selected, kv-head, dim] gathered tensors. Invalid early-prefix
 // blocks are masked before online FP32 softmax. The
 // selected block list is chronological, and the zero-to-three causal tail is
@@ -205,11 +205,15 @@ qwen4_qsa_sparse_gqa_attention(
                                           dbase) +
                    d8);
         }
-        thread T *values = (thread T *)&word;
-        const int d = d8 * 8;
-        STEEL_PRAGMA_UNROLL
-        for (short e = 0; e < 8; ++e) {
-          KVs[k + (d + e) * LDK] = values[e];
+        if constexpr (GQA == 8) {
+          *((threadgroup uint4 *)(KVs + k * LDV) + d8) = word;
+        } else {
+          thread T *values = (thread T *)&word;
+          const int d = d8 * 8;
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; ++e) {
+            KVs[k + (d + e) * LDK] = values[e];
+          }
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -217,8 +221,13 @@ qwen4_qsa_sparse_gqa_attention(
       for (short dd = 0; dd < TDC; ++dd) {
         simdgroup_barrier(mem_flags::mem_none);
         Qtile.template load<T, 1, 1, LDQ, 1>(&Qs[Qs_offset + dd * kFragSize]);
-        Ktile.template load<T, 1, 1, LDK, 1>(
-            &KVs[Ks_offset + dd * kFragSize * LDK]);
+        if constexpr (GQA == 8) {
+          Ktile.template load<T, 1, 1, 1, LDV>(
+              &KVs[sn * LDV + sm + dd * kFragSize]);
+        } else {
+          Ktile.template load<T, 1, 1, LDK, 1>(
+              &KVs[Ks_offset + dd * kFragSize * LDK]);
+        }
         simdgroup_barrier(mem_flags::mem_none);
         tile_matmad(Stile, Qtile, Ktile, Stile);
       }

@@ -23,6 +23,7 @@ from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -2031,14 +2032,23 @@ def _takes_next_prefill_tokens(prefill_model: Any) -> bool:
         return False
 
 
-def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int) -> int:
-    """Size the prefill loops give the next chunk: the step, clamped to the next block boundary."""
+def _expected_chunk_len(
+    step_size: int,
+    remaining: int,
+    kv_total: int,
+    boundary_enabled: bool,
+    block_size: int,
+    stops: tuple[int | None, int | None],
+) -> int:
     next_n = min(step_size, remaining)
     if boundary_enabled and block_size > 0:
-        delta = ((kv_total // block_size) + 1) * block_size - kv_total
-        if delta > 0:
-            next_n = min(next_n, delta)
-    return max(1, next_n)
+        next_n = clamp_prefill_chunk_to_boundary(
+            next_n, cache_tokens=kv_total, block_size=block_size
+        )
+    for stop in stops:
+        if stop is not None and kv_total < stop:
+            next_n = min(next_n, stop - kv_total)
+    return next_n
 
 
 _HY_V4_PREFILL_FLOOR = 4096
@@ -2087,6 +2097,19 @@ def _mimo_fused_full_attention() -> bool:
         return bool(fast_attention._nax_available())
     except Exception:
         return False
+
+
+_session_prefix_dir: ContextVar[str | None] = ContextVar("session_prefix_dir", default=None)
+
+
+@contextmanager
+def session_prefix_cache(directory: Path):
+    """Scope prefix spill to the private cache of a temporary service."""
+    token = _session_prefix_dir.set(str(directory.resolve()))
+    try:
+        yield
+    finally:
+        _session_prefix_dir.reset(token)
 
 
 @dataclass
@@ -2146,6 +2169,10 @@ class SchedulerConfig:
     paged_ssd_cache_auto_size: bool = False
     hot_cache_max_size: int = 0  # In-memory hot cache size in bytes (0 = disabled)
     hot_cache_budget: Any | None = None  # Shared process-wide hot cache budget
+    short_root_tokens: int = 0
+    session_prefix_dir: str | None = field(
+        default_factory=_session_prefix_dir.get, kw_only=True, repr=False
+    )
     # Store top-level ArraysCache recurrent state as SSD sidecars while the
     # ordinary block retains only KV/sliceable payloads.
     gdn_ssd_split_enabled: bool = False
@@ -2159,6 +2186,18 @@ class SchedulerConfig:
     # GC/cleanup settings (memory optimization)
     gc_cleanup_interval: int = 0  # Steps between gc.collect() calls (0=disabled)
     mlx_cache_cleanup_interval: int = 512  # Steps between mx.clear_cache() calls
+
+    @property
+    def uses_session_prefix_cache(self) -> bool:
+        """Whether this scheduler uses temporary write-back storage."""
+        return (
+            self.session_prefix_dir is not None
+            and self.paged_ssd_cache_dir == self.session_prefix_dir
+            and self.hot_cache_max_size > 0
+            and not self.hot_cache_only
+            and not self.hot_cache_write_through
+            and not self.gdn_ssd_split_enabled
+        )
 
 
 @dataclass
@@ -3732,6 +3771,11 @@ class Scheduler:
                 and fast.has_symbol("sparse_gqa_attention")
             ):
                 return 0
+            if self.config.moe_offload_active:
+                text = getattr(self.model, "_language_model", None)
+                step = getattr(text, "_omlx_expert_prefill_step", None)
+                if isinstance(step, int):
+                    return step
             # Offloaded experts are streamed once per prefill forward, so a
             # wider step reads them fewer times; the memory guard still clamps it.
             if self.config.moe_offload_active or (
@@ -4811,7 +4855,11 @@ class Scheduler:
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
+        stops = (system_at, tail_at)
+        Scheduler._announce_first_prefill_chunk(
+            self, input_arr, base_size, boundary_enabled, block_size,
+            embeds_array, prompt_cache, request=request, stops=stops,
+        )
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             # Price the exact chunk execution will run: the shared
@@ -4838,24 +4886,13 @@ class Scheduler:
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
             )
-            n_to_process = min(prefill_step_size, remaining)
+            n_to_process = _expected_chunk_len(
+                prefill_step_size, remaining, base_size + processed_tokens,
+                boundary_enabled, block_size, stops,
+            )
 
             if processed_tokens == 0:
                 Scheduler._clear_cache(self)
-
-            # Boundary-limited step size
-            if boundary_enabled and block_size > 0:
-                n_to_process = clamp_prefill_chunk_to_boundary(
-                    n_to_process,
-                    cache_tokens=base_size + processed_tokens,
-                    block_size=block_size,
-                )
-            # Stop once more at each tail position so its state is captured.
-            for stop_at in (system_at, tail_at):
-                if stop_at is not None and base_size + processed_tokens < stop_at:
-                    n_to_process = min(
-                        n_to_process, stop_at - base_size - processed_tokens
-                    )
 
             atomic_prefix = minimum_prefix if processed_tokens == 0 else 0
             if atomic_prefix:
@@ -4969,6 +5006,7 @@ class Scheduler:
                             base_size + processed_tokens + n_to_process,
                             boundary_enabled,
                             block_size,
+                            stops,
                         )
                         if rest > 0
                         else 0
@@ -4995,6 +5033,7 @@ class Scheduler:
                             base_size + after,
                             boundary_enabled,
                             block_size,
+                            stops,
                         )
                         if rest > 0
                         else 0
@@ -7206,18 +7245,24 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None) -> None:
-        """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
+    def _announce_first_prefill_chunk(
+        self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache, *, request, stops
+    ) -> None:
+        """Announce the first chunk with the same PLE history as the resumed request."""
         prefetch = getattr(self.model, "prefetch_ple", None)
         engram_prefetch = getattr(self.model, "prefetch_engram", None)
         if (prefetch is None and engram_prefetch is None) or embeds_array is not None or tokens.shape[1] == 0:
             return
         remaining = tokens.shape[1]
         first_n = _expected_chunk_len(
-            self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size
+            self._prefill_step_size_for_progress(0, remaining), remaining,
+            base_size, boundary_enabled, block_size, stops,
         )
         if prefetch is not None:
-            prefetch(tokens[:, :first_n], tokens[:, :0])
+            history = tokens[:, :0]
+            if base_size and Scheduler._qwen4_ple_gathers_ahead(self):
+                history = mx.array(request.prompt_token_ids[:base_size], dtype=tokens.dtype)[None]
+            prefetch(tokens[:, :first_n], history)
         if engram_prefetch is not None:
             engram_prefetch(tokens[:, :first_n], tokens[:, :0], cache=cache)
 
@@ -7496,6 +7541,7 @@ class Scheduler:
             state.base_size + processed,
             state.boundary_enabled,
             state.block_size,
+            (state.system_at, state.tail_at),
         )
 
     def _step_prefill_chunk(self, state: _PrefillState) -> bool:
@@ -7557,7 +7603,11 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
+                    Scheduler._announce_first_prefill_chunk(
+                        self, state.tokens_remaining, state.base_size, state.boundary_enabled,
+                        state.block_size, None, state.cache, request=state.request,
+                        stops=(state.system_at, state.tail_at),
+                    )
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
@@ -7579,18 +7629,10 @@ class Scheduler:
                 return plan
             # The helper left; this chunk is planned locally below.
 
-        # Clamp to the next block boundary so boundary snapshots fire exactly.
-        if state.boundary_enabled and state.block_size > 0:
-            n = clamp_prefill_chunk_to_boundary(
-                n,
-                cache_tokens=state.base_size + state.tokens_processed,
-                block_size=state.block_size,
-            )
-        # Stop once more at each tail position so its state is captured.
-        cache_tokens = state.base_size + state.tokens_processed
-        for stop_at in (state.system_at, state.tail_at):
-            if stop_at is not None and cache_tokens < stop_at:
-                n = min(n, stop_at - cache_tokens)
+        n = _expected_chunk_len(
+            n, remaining, state.base_size + state.tokens_processed,
+            state.boundary_enabled, state.block_size, (state.system_at, state.tail_at),
+        )
 
         # Adaptive throttle — see _adaptive_chunk_size docstring. Raises
         # if even prefill_min_chunk_tokens would exceed the cap; #1405
@@ -8881,8 +8923,9 @@ class Scheduler:
     ) -> tuple[int | None, bool]:
         """Return ``(stop_at, end_tail)`` for this prefill's tail snapshot.
 
-        The tail ends at the generation prompt when it lies inside the prefill,
-        at the prefill end for raw prompts, and nowhere once the marker is cached.
+        Keep the original generation marker. Persistent text headers can
+        also reuse the last prefill row, just as raw prompts do.
+        Skip the extra snapshot if the marker was already cached.
         """
         if not boundary_enabled:
             return None, False
@@ -8893,6 +8936,17 @@ class Scheduler:
         if base_size < gen_start < prefill_end:
             if gen_start < self._minimum_prefill_prefix(request):
                 return None, False
+            # Keep the same prompt rows and cache through the persistent header.
+            # Retain both snapshots for independently primed packed requests.
+            text = getattr(self.model, "_language_model", None)
+            if (
+                getattr(text, "_omlx_prefill_persistent_suffix", False) is True
+                and getattr(request, "generation_prompt_persists", False)
+                and not getattr(request, "vlm_image_hash", None)
+                and getattr(request, "vlm_inputs_embeds", None) is None
+                and not getattr(request, "requeue_media_end", 0)
+            ):
+                return gen_start, True
             return gen_start, False
         return None, False
 
@@ -17511,7 +17565,7 @@ class Scheduler:
             else:
                 expected_kv_bytes_per_token = 200_000  # PagedSSDCacheManager default
 
-            # Initialize paged SSD cache manager for SSD storage
+            session_cache = self.config.uses_session_prefix_cache
             self.paged_ssd_cache_manager = PagedSSDCacheManager(
                 cache_dir=cache_dir,
                 max_size_bytes=self.config.paged_ssd_cache_max_size,
@@ -17527,7 +17581,11 @@ class Scheduler:
                 expected_block_size_tokens=self.config.paged_cache_block_size,
                 expected_kv_bytes_per_token=expected_kv_bytes_per_token,
                 gdn_sidecar_state_dtype=self.config.gdn_sidecar_state_dtype,
+                session_prefix_cache=session_cache,
             )
+
+            if self.config.hot_cache_only:
+                self.paged_ssd_cache_manager.short_root_tokens = self.config.short_root_tokens
 
             # Connect paged SSD cache manager to PagedCacheManager
             if self.paged_cache_manager is not None:
@@ -17544,7 +17602,9 @@ class Scheduler:
             # Initialize boundary snapshot SSD store for offloading
             # non-sliceable cache snapshots during prefill.
             # Skip in hot_cache_only mode since snapshots would never be written.
-            if BoundarySnapshotSSDStore is not None and not self.config.hot_cache_only:
+            if session_cache:
+                logger.info("Session prefix spill active with in-memory boundary snapshots")
+            elif BoundarySnapshotSSDStore is not None and not self.config.hot_cache_only:
                 try:
                     self._boundary_snapshot_store = BoundarySnapshotSSDStore(
                         base_dir=Path(self.config.paged_ssd_cache_dir),

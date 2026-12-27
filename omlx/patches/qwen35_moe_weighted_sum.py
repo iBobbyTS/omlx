@@ -63,6 +63,10 @@ def _should_route(self: Any, x: mx.array, target_verify: bool, min_tokens: int) 
     if x.shape[-2] * int(getattr(self, "top_k", 0)) < 64:
         return False
     switch_mlp = getattr(self, "switch_mlp", None)
+    if getattr(getattr(switch_mlp, "cache", None), "stacked", None) is not None:
+        return bool(getattr(switch_mlp.cache, "mapped_fields", None)) and hasattr(
+            switch_mlp, "weighted_prefill"
+        )
     if switch_mlp is None or not hasattr(switch_mlp, "down_proj"):
         return False
     # Either the stock split projections or the omlx gate+up fused layout
@@ -79,6 +83,8 @@ def _native_switch_weighted_sum(
     scores: mx.array,
     weighted_sum: Callable[..., mx.array],
 ) -> mx.array:
+    if getattr(getattr(switch_mlp, "cache", None), "stacked", None) is not None:
+        return switch_mlp.weighted_prefill(x, inds, scores, weighted_sum)
     # oQh experts read the rotated token rows, with gate | up fused.
     oqh_experts = getattr(switch_mlp, "oqh_experts", None)
     if oqh_experts is not None:
@@ -167,7 +173,11 @@ def _fast_moe(self: Any, x: mx.array, target_verify: bool) -> mx.array:
     y = _native_switch_weighted_sum(self.switch_mlp, x, inds, scores, weighted_sum)
 
     if hasattr(self, "shared_expert") and hasattr(self, "shared_expert_gate"):
-        shared_y = _call_shared_expert(self, x, target_verify)
+        dispatch = getattr(self, "_omlx_qwen4_ane", None)
+        if dispatch is not None and dispatch.matches(x):
+            shared_y = dispatch.project(x, [y])
+        else:
+            shared_y = _call_shared_expert(self, x, target_verify)
         shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
         y = y + shared_y
     return y

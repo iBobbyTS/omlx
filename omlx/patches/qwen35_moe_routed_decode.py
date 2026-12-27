@@ -79,12 +79,17 @@ nothing to bound here. Only scheduling changes.
 from __future__ import annotations
 
 import logging
+import threading
+from contextlib import contextmanager
 from functools import cache, wraps
 from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
+
+from omlx.utils.hardware import is_m4_max
 
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -510,8 +515,24 @@ def _down_kernel(routed: _Format, shared: _Format | None):
     )
 
 
+def _window_experts(source):
+    """Select resident or shared operands in both dot products of a routed launch."""
+    route = "const size_t expert = size_t(rhs[slot]);"
+    operands = "*)w, scales, biases, expert"
+    if source.count(route) != 1 or source.count(operands) != 2:
+        raise ValueError("Incompatible routed expert kernel layout")
+    return source.replace(route, """
+      const size_t location = size_t(rhs[slot]);
+      const bool spill = location >= SLOTS;
+      const size_t expert = spill ? location - SLOTS : location;
+      const auto active_w = spill ? spill_w : w;
+      const auto active_s = spill ? spill_s : scales;
+      const auto active_b = spill ? spill_b : biases;
+    """).replace(operands, "*)active_w, active_s, active_b, expert")
+
+
 @cache
-def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
+def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format, split=False):
     """The folded gate+up/SwiGLU launch for every row of a verify window."""
     header = (
         _COMMON
@@ -523,30 +544,41 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
+            + ("_staged" if split else "")
         ),
         input_names=[
-            "x", "w", "scales", "biases", "rhs",
+            "x", "w", "scales", "biases",
+            *(["spill_w", "spill_s", "spill_b"] if split else []), "rhs",
             "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
         ],
         output_names=["y"],
         header=header,
-        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + _GATE_UP_ROUTED + "    }\n",
+        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + (
+            _window_experts(_GATE_UP_ROUTED) if split else _GATE_UP_ROUTED
+        ) + "    }\n",
     )
 
 
 @cache
-def _down_window_kernel(routed: _Format, shared: _Format):
+def _down_window_kernel(routed: _Format, shared: _Format, split=False):
     """The folded down/combine launch for every row of a verify window."""
     header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
         "GATE_VALUE", "x[TOPK * K + KS]"
     )
     return mx.fast.metal_kernel(
-        name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
-        input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
+        name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}"
+        + ("_staged" if split else ""),
+        input_names=[
+            "x", "w", "scales", "biases",
+            *(["spill_w", "spill_s", "spill_b"] if split else []),
+            "sd_w", "sd_s", "sd_b", "rhs", "scores",
+        ],
         output_names=["y"],
         header=header,
-        source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
+        source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + (
+            _window_experts(tail) if split else tail
+        ) + "    }\n",
     )
 
 
@@ -682,9 +714,8 @@ def _shared_formats(block, hidden: int, dtype: mx.Dtype):
     )
 
 
-def _build_plan(block) -> _Plan | None:
+def _build_plan(block, *, split=False) -> _Plan | None:
     """Kernels and operands for one MoE block, or None outside the layout."""
-    from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
 
     switch_mlp = block.get("switch_mlp")
     if block.training or switch_mlp is None or block.top_k not in TOP_KS:
@@ -782,8 +813,8 @@ def _build_plan(block) -> _Plan | None:
         down_threadgroup=(32, top_k + 1, 1),
         shared_gate_up_operands=shared_gate_up,
         shared_down_operands=shared_down,
-        window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt),
-        window_down_kernel=_down_window_kernel(d_fmt, sd_fmt),
+        window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt, split),
+        window_down_kernel=_down_window_kernel(d_fmt, sd_fmt, split),
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
@@ -806,6 +837,222 @@ def routed_decode_plan(block, x) -> _Plan | None:
     if plan is None or plan.hidden != hidden or plan.dtype != x.dtype:
         return None
     return plan
+
+
+# Resident-slot verification and delayed checks adapted from iggerask,
+# jundot/omlx#6112 (Apache-2.0). The host reads misses in one native batch.
+class _OffloadBlockView(nn.Module):
+
+    def __init__(self, block, switch_mlp):
+        super().__init__()
+        self.top_k = block.top_k
+        self.switch_mlp = switch_mlp
+        for name in ("gate", "shared_expert", "shared_expert_gate"):
+            child = block.get(name)
+            if child is not None:
+                setattr(self, name, child)
+
+
+def _slot_linear(arrays, qparams):
+    lin = QuantizedSwitchLinear.__new__(QuantizedSwitchLinear)
+    nn.Module.__init__(lin)
+    lin.group_size, lin.bits, lin.mode = qparams
+    for name, a in zip(("weight", "scales", "biases"), arrays):
+        if a is not None:
+            lin[name] = a
+    return lin
+
+
+def _build_offload_plan(block, split=False):
+    cache = block.switch_mlp.cache
+    if cache.gate_rows is None:
+        return None
+    switch = nn.Module()
+    switch.activation = block.switch_mlp.activation
+    switch.gate_up_proj = _slot_linear(cache.resident["gate_up"], cache.qparams["gate_up"])
+    switch.down_proj = _slot_linear(cache.resident["down_proj"], cache.qparams["down_proj"])
+    view = _OffloadBlockView(block, switch)
+    view.train(block.training)
+    plan = _build_plan(view, split=split)
+    if plan is None or plan.gate_up_operands[0].dtype != cache.resident["gate_up"][0].dtype:
+        return None
+    return plan._replace(gate_up_operands=(), down_operands=())
+
+
+def _is_offloaded(block) -> bool:
+    cache = getattr(block.get("switch_mlp"), "cache", None)
+    return getattr(cache, "moe_offload_cache", False) and cache.stacked is not None
+
+
+def _no_barrier():
+    return None
+
+
+# Inside offload_check_scope a layer's route check runs in the next offloaded layer's
+# call, which installs the misses in place before submitting its own routing.
+# At most one layer is unchecked, nothing evaluates it before its check, and the
+# scope checks the last one when it closes.
+_DEFERRED = threading.local()
+
+
+@contextmanager
+def offload_check_scope(*, prefill=False):
+    """Allow deferred route checks inside a Qwen4 layer loop."""
+    outer = getattr(_DEFERRED, "scope", None)
+    _DEFERRED.scope = "prefill" if prefill else "decode"
+    try:
+        yield
+    finally:
+        _DEFERRED.scope = outer
+        offload_check_resolve()
+
+
+def offload_check_pending() -> bool:
+    """Whether a layer's experts wait for their route check (no eval may run)."""
+    return getattr(_DEFERRED, "pending", None) is not None
+
+
+def _ensure_routes(cache, ids, inplace: bool) -> None:
+    work = cache.verify_workspace
+    if work is not None and (work.template is not None or len(ids) > cache.capacity):
+        work.read(cache, ids)
+        return
+    if any(e not in cache.slot_of for e in ids):
+        cache._inplace = inplace
+        try:
+            cache._ensure_ids(ids, on_slow_read=_no_barrier)
+        finally:
+            cache._inplace = False
+    else:
+        cache.hits += len(set(ids))
+        cache.record_routes(ids)
+
+
+def offload_check_resolve() -> None:
+    """Check the pending layer's routes and install its misses in place."""
+    pending = getattr(_DEFERRED, "pending", None)
+    if pending is None:
+        return
+    _DEFERRED.pending = None
+    cache, inds, staged = pending
+    _ensure_routes(cache, inds.reshape(-1).tolist(), inplace=True)
+    if staged is not None:
+        cache.verify_workspace.previous = staged
+
+
+def offload_routed(block, x):
+    """An offloaded block's output for 1..``WINDOW_MAX_ROWS`` rows through the
+    fused one-token or window kernels on its slots (misses installed first)."""
+    # Whatever this call does next may evaluate the pending layer's experts.
+    offload_check_resolve()
+    if (
+        x.ndim != 3
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or block.top_k not in TOP_KS
+    ):
+        return None
+    hidden = x.shape[-1]
+    rows = x.size // hidden
+    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
+        x, block.num_experts, WINDOW_MAX_ROWS
+    ):
+        return None
+    # A short tail before the chat boundary is still a prefill. Its router
+    # and combine must use the resident model's multi-row arithmetic.
+    if rows > 1 and getattr(_DEFERRED, "scope", None) == "prefill":
+        return None
+    cache = block.switch_mlp.cache
+    workspace = cache.verify_workspace
+    shared_only = workspace is not None and workspace.template is not None
+    staged = rows * block.top_k > cache.capacity
+    if staged and (
+        workspace is None
+        or rows * block.top_k > workspace.capacity
+        or getattr(_DEFERRED, "scope", None) != "decode"
+    ):
+        return None
+    split = staged and not shared_only
+    label = "_omlx_offload_wide_plan" if split else "_omlx_offload_decode_plan"
+    plan = block.__dict__.get(label, False)
+    if plan is False:
+        plan = _build_offload_plan(block, split=split)
+        block.__dict__[label] = plan
+    if plan is None or plan.hidden != hidden or plan.dtype != x.dtype:
+        return None
+    if rows > 1 and not plan.fold:
+        return None
+    gate = block.get("gate")
+    if rows > 1 and plan.router_logits is None and not _quantized_ok(
+        gate, nn.QuantizedLinear
+    ):
+        return None
+    flat = x.reshape(rows, hidden)
+    shared = shared_gate = None
+    if not plan.fold:
+        shared = block["shared_expert"](x)
+        shared_gate = block["shared_expert_gate"](x)
+        if shared.dtype != x.dtype or shared_gate.dtype != x.dtype:
+            return None
+    if plan.router_logits is not None:
+        logits = plan.router_logits(flat)
+    elif rows == 1:
+        logits = gate(flat)
+    else:
+        # Stock quantized_matmul changes kernels with the row count.
+        logits = row_exact_linear(gate, flat)
+    routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+    if routing is None:
+        routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
+    inds, scores = routing
+    if scores.dtype != x.dtype:
+        return None
+    key = "_omlx_wide_proven" if staged else "_omlx_offload_decode_proven"
+    proven = block.__dict__.get(key, False)
+    defer = (
+        not cache.warm and proven and getattr(_DEFERRED, "scope", None) is not None
+    )
+    if defer:
+        mx.async_eval(inds)
+    elif not cache.warm:
+        _ensure_routes(cache, inds.reshape(-1).tolist(), inplace=False)
+    if shared_only:
+        slots = mx.take(workspace.map, inds).astype(inds.dtype)
+        bound = plan._replace(
+            gate_up_operands=workspace.buffers["gate_up"],
+            down_operands=workspace.buffers["down_proj"],
+        )
+    elif staged:
+        slots = mx.take(workspace.map, inds).astype(inds.dtype)
+        bound = plan._replace(
+            gate_up_operands=(*cache.resident["gate_up"], *workspace.buffers["gate_up"]),
+            down_operands=(*cache.resident["down_proj"], *workspace.buffers["down_proj"]),
+            gate_up_template=plan.gate_up_template + [("SLOTS", cache.capacity)],
+            down_template=plan.down_template + [("SLOTS", cache.capacity)],
+        )
+    else:
+        slots = mx.take(cache.map, inds).astype(inds.dtype)
+        if defer:
+            # An unchecked miss maps to -1 (all ones unsigned).
+            slots = mx.minimum(slots, cache.capacity - 1)
+        bound = plan._replace(
+            gate_up_operands=tuple(cache.resident["gate_up"]),
+            down_operands=tuple(cache.resident["down_proj"]),
+        )
+    if rows == 1:
+        y = routed_decode(bound, flat, slots, scores, shared, shared_gate)
+    else:
+        y = routed_window(bound, flat, slots, scores)
+    if not proven:
+        mx.eval(y)
+        block.__dict__[key] = True
+    elif defer:
+        _DEFERRED.pending = (cache, inds, y if staged or shared_only else None)
+    elif not cache.warm:
+        # The readback drained the GPU.
+        mx.async_eval(y)
+        if shared_only:
+            workspace.previous = y
+    return y.reshape(x.shape)
 
 
 def _down(plan: _Plan, h, indices, scores, shape, shared=None, gate=None):
@@ -876,6 +1123,11 @@ def routed_decode_logits(plan: _Plan, x, logits, shared=None, gate=None):
 def _window_down(plan: _Plan, h, indices, scores):
     rows = indices.shape[0]
     rps = _down_rows(rows)
+    if (
+        rows > 2 and plan.top_k == 8 and plan.hidden == 2048
+        and plan.down_operands[0].shape[-1] == 64 and is_m4_max()
+    ):
+        rps = 8
     return plan.window_down_kernel(
         inputs=[h, *plan.down_operands, *plan.shared_down_operands, indices, scores],
         template=plan.down_template + [("RPS", rps), ("M", rows)],
@@ -984,7 +1236,11 @@ def _ensure_verify_window_patch(cls) -> None:
     @wraps(original)
     def verify_window(self, feed_forward, x):
         armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
+        if armed and isinstance(feed_forward, cls) and _is_offloaded(feed_forward):
+            y = offload_routed(feed_forward, x)
+            if y is not None:
+                return y
+        elif armed and isinstance(feed_forward, cls):
             y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
@@ -1015,6 +1271,9 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_call(self, x):
         global _DISABLED, _PROVEN
+        if _is_offloaded(self):
+            y = offload_routed(self, x)
+            return orig_call(self, x) if y is None else y
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
             # Batched one-token decode: every row runs the one-token

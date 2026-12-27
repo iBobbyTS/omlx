@@ -333,6 +333,36 @@ class TestSchedulerInitialization:
         assert scheduler.uid_to_request_id == {}
         assert scheduler.batch_generator is None
 
+    def test_session_prefix_cache_is_bound_to_one_directory(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        def build(path, **options):
+            return SchedulerConfig(
+                paged_ssd_cache_dir=str(path),
+                hot_cache_max_size=256 * 1024**2,
+                **options,
+            )
+
+        root = tmp_path / "session"
+        with scheduler_module.session_prefix_cache(root):
+            selected = build(root)
+            other = build(tmp_path / "another")
+            durable = build(root, hot_cache_write_through=True)
+            split = build(root, gdn_ssd_split_enabled=True)
+        after = build(root)
+        assert selected.uses_session_prefix_cache
+        assert not any(
+            config.uses_session_prefix_cache for config in (other, durable, split, after)
+        )
+        scheduler = Scheduler(
+            model=mock_model, tokenizer=mock_tokenizer, config=copy.copy(selected)
+        )
+        try:
+            assert scheduler.paged_ssd_cache_manager.session_prefix_cache
+            assert scheduler._boundary_snapshot_store is None
+        finally:
+            scheduler.shutdown()
+
     def test_init_with_custom_config(self, mock_model, mock_tokenizer):
         """Test Scheduler initializes with custom config."""
         config = SchedulerConfig(
@@ -2369,6 +2399,101 @@ class TestSchedulerStatistics:
             )
         expected = scheduler_module._QWEN4_WIDE_PREFILL_STEP if offload else 0
         assert scheduler._qwen4_wide_prefill_step == expected
+
+    @pytest.mark.parametrize("offload, expected", [(True, 4096), (False, 0)])
+    def test_qwen4_mapped_prefill_uses_the_expert_step_only_when_offloaded(
+        self, mock_model, mock_tokenizer, offload, expected
+    ):
+        mock_model.config.model_type = "qwen4_exp_text"
+        mock_model._language_model = SimpleNamespace(_omlx_expert_prefill_step=4096)
+        with (
+            patch("omlx.custom_kernels.attention.fast.is_native_available", return_value=True),
+            patch("omlx.custom_kernels.attention.fast.has_symbol", return_value=True),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=False),
+            patch("omlx.settings.get_system_memory", return_value=36 * 1024**3),
+        ):
+            scheduler = Scheduler(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(moe_offload_active=offload),
+            )
+        assert scheduler._qwen4_wide_prefill_step == expected
+
+    @pytest.mark.parametrize(
+        "opted_in, persists, image, base, minimum, enabled, expected",
+        [
+            (True, True, None, 0, 0, True, (181, True)),
+            (True, True, None, 42, 0, True, (181, True)),
+            (True, False, None, 0, 0, True, (181, False)),
+            (False, True, None, 0, 0, True, (181, False)),
+            (True, True, "image", 0, 0, True, (181, False)),
+            (True, True, None, 181, 0, True, (None, False)),
+            (True, True, None, 0, 182, True, (None, False)),
+            (True, True, None, 0, 0, False, (None, False)),
+        ],
+    )
+    def test_qwen4_persistent_generation_suffix(
+        self, mock_model, mock_tokenizer, opted_in, persists, image, base,
+        minimum, enabled, expected,
+    ):
+        mock_model._language_model = SimpleNamespace(
+            _omlx_prefill_persistent_suffix=opted_in
+        )
+        mock_model.minimum_prefill_prefix = lambda ids: minimum
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="persistent-header",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = list(range(186))
+        request.generation_prompt_start = 181
+        request.generation_prompt_persists = persists
+        request.vlm_image_hash = image
+        result = scheduler._prefill_tail_plan(request, base, 186 - base, enabled)
+        assert result == expected
+
+    @pytest.mark.parametrize(
+        "field, value", [("vlm_inputs_embeds", object()), ("requeue_media_end", 87)]
+    )
+    def test_qwen4_persistent_suffix_keeps_media_boundary(
+        self, mock_model, mock_tokenizer, field, value
+    ):
+        mock_model._language_model = SimpleNamespace(
+            _omlx_prefill_persistent_suffix=True
+        )
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="media-prefix",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = list(range(186))
+        request.generation_prompt_start = 181
+        request.generation_prompt_persists = True
+        setattr(request, field, value)
+        assert scheduler._prefill_tail_plan(request, 0, 186, True) == (181, False)
+
+    def test_qwen4_persistent_suffix_keeps_shared_prefix_stop(
+        self, mock_model, mock_tokenizer
+    ):
+        mock_model._language_model = SimpleNamespace(
+            _omlx_prefill_persistent_suffix=True
+        )
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        request = Request(
+            request_id="shared-system",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = list(range(186))
+        request.generation_prompt_start = 181
+        request.generation_prompt_persists = True
+        request.system_prefix_end = 84
+        assert scheduler._prefill_system_stop(request, 0, 186, True) == 84
+        assert scheduler._prefill_tail_plan(request, 0, 186, True) == (181, True)
+        request.generation_prompt_start = 0
+        assert scheduler._prefill_tail_plan(request, 0, 186, True) == (None, True)
 
     def test_offload_slots_released_for_a_lone_prefill_until_decode(
         self, mock_model, mock_tokenizer

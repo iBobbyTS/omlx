@@ -1269,6 +1269,27 @@ def _log_ane_benchmark_trace(
         full_shapes = sum(full for full, _ in divisions)
         tail = sum(remainder for _, remainder in divisions)
 
+    pipeline = config.get("pipeline")
+    tiled = {}
+    if pipeline:
+        from ..patches.qwen35_moe_weighted_sum import _MIN_TOKENS
+
+        offset = 0
+        tail = 0
+        tiled = dict.fromkeys(("mlp", "gdn", "gdn_output", "qsa"), 0)
+        for width in accounting_widths:
+            offset += width
+            if not pipeline["minimum"] <= width <= sequence_length:
+                tail += width
+                continue
+            tiled["gdn"] += 1
+            tiled["mlp"] += width >= _MIN_TOKENS
+            tiled["gdn_output"] += width >= pipeline["output_minimum"]
+            tiled["qsa"] += (
+                width >= pipeline["query_minimum"]
+                and offset > pipeline["indexer_budget"]
+            )
+
     def width_histogram(values: list[int]) -> str:
         counts: dict[int, int] = {}
         for value in values:
@@ -1311,10 +1332,17 @@ def _log_ane_benchmark_trace(
         "categories": {},
     }
 
-    for category, layer_key, compiled_key in (
+    categories = [
         ("mlp", "mlp_layers", "compiled_mlp_layers"),
         ("gdn", "gdn_layers", "compiled_gdn_layers"),
-    ):
+    ]
+    if pipeline:
+        config = {**config, "query_layers": pipeline["query_layers"]}
+        categories.extend([
+            ("gdn_output", "gdn_layers", "compiled_gdn_layers"),
+            ("qsa", "query_layers", "query_layers"),
+        ])
+    for position, (category, layer_key, compiled_key) in enumerate(categories):
         values = profile.get(category, {})
         operations = int(values.get("operations", 0) or 0)
         configured_layers = int(config.get(layer_key, 0) or 0)
@@ -1328,7 +1356,9 @@ def _log_ane_benchmark_trace(
             compiled_layers if compiled_layers is not None else configured_layers
         )
         observed_shapes = operations / layers if layers > 0 else 0.0
-        expected_operations = full_shapes * layers
+        expected_operations = tiled.get(category, full_shapes) * layers
+        if pipeline:
+            compiled_layers = pipeline["loaded"][position]
         per_op = max(operations, 1)
         elapsed_ns = (
             prefill_duration_s * 1e9
@@ -2397,12 +2427,16 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
             loaded_model = getattr(engine, "_model", None)
+            if loaded_model is None:
+                loaded_model = getattr(engine, "_vlm_model", None)
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )
             compiled_gdn = getattr(
                 loaded_model, "_omlx_ane_gdn_prefill_count", None
             )
+            pipeline = getattr(loaded_model, "_omlx_qwen4_ane_layout", None)
+            del loaded_model
             ane_active = bool(compiled_mlp or compiled_gdn)
             ane_trace_config = {
                 "sequence_length": int(
@@ -2434,6 +2468,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 ),
                 "active": ane_active,
             }
+            if pipeline and ane_active:
+                ane_trace_config["pipeline"] = pipeline
+
             if not ane_active:
                 run.feature_flags = [
                     flag
@@ -2462,6 +2499,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             None,
         )
         effective_scheduler = getattr(runtime_scheduler, "config", None)
+        # Only the local, no-prefix-cache, single-engine harness opts in.
+        # Keep the 2048-token warmup identical across measured step sizes.
+        local_step = os.environ.get("OMLX_LOCAL_BENCH_QWEN4_STEP")
+        if local_step and os.environ.get("OMLX_LOCAL_BENCH_PHASE_TIMES") == "1":
+            if (
+                model_type not in QWEN4_EXP_MODEL_TYPES
+                or effective_scheduler is None
+                or runtime_scheduler.block_aware_cache is not None
+                or int(local_step) not in (2048, 4096, 8192)
+                or int(local_step) > effective_scheduler.max_num_batched_tokens
+            ):
+                raise ValueError("Unsupported local Qwen4 prefill configuration")
+            effective_scheduler.prefill_step_size = int(local_step)
         logger.info(
             "[benchmark-scheduler-config] configured_step=%s effective_step=%s "
             "effective_qwen_floor=%s configured_block_size=%s "

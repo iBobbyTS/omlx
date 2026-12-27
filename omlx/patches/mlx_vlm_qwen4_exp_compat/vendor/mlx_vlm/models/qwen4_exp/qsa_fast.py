@@ -15,7 +15,9 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
-from . import qsa_nax
+from omlx.utils.hardware import is_m4_max
+
+from . import qsa_blocks, qsa_nax, qsa_reduction
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
 IndexRoPE = Callable[[mx.array, mx.array], mx.array]
@@ -401,18 +403,23 @@ _DECODE_SDPA_PASS1_SOURCE = r"""
     constexpr int v_per_thread = V / BD;
     typedef float U;
 
-    thread U q[qk_per_thread];
-    thread U o[v_per_thread] = {0};
+#ifndef QSA_PACKED_MASK
+    constexpr int HPT = 1;
+#endif
+    // Adjacent query heads visit the same selected positions and share K/V loads.
+    thread U q[HPT][qk_per_thread];
+    thread U o[HPT][v_per_thread] = {};
 
     const int kv_head_idx = threadgroup_position_in_grid.x;
-    const int block_idx = threadgroup_position_in_grid.z;
+    const int row = int(threadgroup_position_in_grid.z) / BLOCKS;
+    const int rows = int(threadgroups_per_grid.z) / BLOCKS;
+    const int block_idx = int(threadgroup_position_in_grid.z) % BLOCKS;
     const int gqa_factor = threads_per_threadgroup.y;
-    const int q_head_idx = gqa_factor * kv_head_idx + thread_position_in_threadgroup.y;
+    const int first_head = HPT * (gqa_factor * kv_head_idx + thread_position_in_threadgroup.y);
     const uint simd_lid = thread_index_in_simdgroup;
-    const int N = int(keys_shape[2]);
+    const int N = int(keys_shape[2]) - rows + row + 1;
     const int k_seq_stride = int(keys_strides[2]);
     const int v_seq_stride = int(values_strides[2]);
-    const int mask_stride = int(mask_strides[3]);
 
     const device T* kp = keys + kv_head_idx * keys_strides[1]
         + block_idx * k_seq_stride + simd_lid * qk_per_thread * keys_strides[3];
@@ -420,112 +427,82 @@ _DECODE_SDPA_PASS1_SOURCE = r"""
         + block_idx * v_seq_stride + simd_lid * v_per_thread * values_strides[3];
 
     const float sc = scale[0];
-    for (int i = 0; i < qk_per_thread; i++) {
-        q[i] = static_cast<U>(sc) * queries[
-            q_head_idx * queries_strides[1] + (simd_lid * qk_per_thread + i) * queries_strides[3]];
+    U max_score[HPT], sum_exp_score[HPT];
+    for (int head = 0; head < HPT; head++) {
+        const int q_head_idx = first_head + head;
+        for (int i = 0; i < qk_per_thread; i++) {
+            q[head][i] = static_cast<U>(sc) * queries[
+                q_head_idx * queries_strides[1] + row * queries_strides[2] +
+                (simd_lid * qk_per_thread + i) * queries_strides[3]];
+        }
+        max_score[head] = Limits<U>::finite_min;
+        sum_exp_score[head] = 0;
     }
-
-    U max_score = Limits<U>::finite_min;
-    U sum_exp_score = 0;
 
     // This partition's positions are block_idx + t * BLOCKS.
     const int count = N > block_idx ? (N - block_idx + BLOCKS - 1) / BLOCKS : 0;
     for (int base = 0; base < count; base += 32) {
+#ifdef QSA_PACKED_MASK
+        const int group = row * (BLOCKS / 4) + block_idx / 4;
+        uint selected = mask[group * WORDS + base / 32];
+#else
         const int t = base + int(simd_lid);
-        const bool use = t < count && mask[(block_idx + t * BLOCKS) * mask_stride];
+        const bool use = t < count && mask[(block_idx + t * BLOCKS) * mask_strides[3]];
         uint64_t selected = uint64_t(simd_ballot(use));
+#endif
         while (selected != 0) {
             const int step = base + int(ctz(selected));
+#ifdef QSA_PACKED_MASK
+            // Four consecutive partitions share the open block's bit.
+            if (step >= count) break;
+#endif
             selected &= selected - 1;
             const device T* ki = kp + step * BLOCKS * k_seq_stride;
             const device T* vi = vp + step * BLOCKS * v_seq_stride;
 
-            U score = 0;
-            for (int i = 0; i < qk_per_thread; i++) {
-                score += q[i] * ki[i * keys_strides[3]];
+            const auto accumulate = [&](uint ks, uint vs) {
+                for (int head = 0; head < HPT; head++) {
+                    U score = 0;
+                    for (int i = 0; i < qk_per_thread; i++) {
+                        score += q[head][i] * ki[i * ks];
+                    }
+                    score = simd_sum(score);
+
+                    U new_max = max(max_score[head], score);
+                    U factor = fast::exp(max_score[head] - new_max);
+                    U exp_score = fast::exp(score - new_max);
+
+                    max_score[head] = new_max;
+                    sum_exp_score[head] = sum_exp_score[head] * factor + exp_score;
+
+                    for (int i = 0; i < v_per_thread; i++) {
+                        o[head][i] = o[head][i] * factor + exp_score * vi[i * vs];
+                    }
+                }
+            };
+#ifdef QSA_PACKED_MASK
+            // A reserved time dimension need not make the head elements strided.
+            if (keys_strides[3] == 1 && values_strides[3] == 1) {
+                accumulate(1, 1);
+                continue;
             }
-            score = simd_sum(score);
-
-            U new_max = max(max_score, score);
-            U factor = fast::exp(max_score - new_max);
-            U exp_score = fast::exp(score - new_max);
-
-            max_score = new_max;
-            sum_exp_score = sum_exp_score * factor + exp_score;
-
-            for (int i = 0; i < v_per_thread; i++) {
-                o[i] = o[i] * factor + exp_score * vi[i * values_strides[3]];
-            }
+#endif
+            accumulate(keys_strides[3], values_strides[3]);
         }
     }
 
-    const int o_offset = q_head_idx;
-    if (simd_lid == 0) {
-        sums[o_offset * BLOCKS + block_idx] = sum_exp_score;
-        maxs[o_offset * BLOCKS + block_idx] = max_score;
-    }
-    for (int i = 0; i < v_per_thread; i++) {
-        partials[o_offset * BLOCKS * V + block_idx * V + simd_lid * v_per_thread + i] =
-            static_cast<T>(o[i]);
-    }
-"""
-
-_DECODE_SDPA_PASS2_SOURCE = r"""
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D / BD;
-    typedef float U;
-
-    thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
-
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const int q_offset = threadgroup_position_in_grid.x;
-    const device T* pp = partials + q_offset * BLOCKS * D + simd_gid * D
-        + simd_lid * elem_per_thread;
-    const device float* sp = sums + q_offset * BLOCKS;
-    const device float* mp = maxs + q_offset * BLOCKS;
-
-    U sum_exp_score = 0.0;
-    U max_score = Limits<U>::finite_min;
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
-    }
-    max_score = simd_max(max_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_gid] - max_score);
-        for (int i = 0; i < elem_per_thread; i++) {
-            o[i] += factor * static_cast<U>(pp[i]);
+    for (int head = 0; head < HPT; head++) {
+        const int o_offset = (first_head + head) * rows + row;
+        if (simd_lid == 0) {
+            sums[o_offset * BLOCKS + block_idx] = sum_exp_score[head];
+            maxs[o_offset * BLOCKS + block_idx] = max_score[head];
         }
-        mp += BN;
-        sp += BN;
-        pp += BN * D;
-    }
-
-    for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (simd_lid == 0) {
-        for (int i = 0; i < elem_per_thread; i++) {
-            out[q_offset * D + simd_gid * elem_per_thread + i] = static_cast<T>(o[i]);
+        for (int i = 0; i < v_per_thread; i++) {
+            partials[o_offset * BLOCKS * V + block_idx * V + simd_lid * v_per_thread + i] =
+                static_cast<T>(o[head][i]);
         }
     }
 """
-
 
 @functools.lru_cache(maxsize=None)
 def _gpu_class() -> str:
@@ -607,7 +584,7 @@ def masked_decode_sdpa(
                     name="omlx_qwen4_masked_decode_sdpa_2",
                     input_names=["partials", "sums", "maxs"],
                     output_names=["out"],
-                    source=_DECODE_SDPA_PASS2_SOURCE,
+                    source=qsa_reduction.COMBINE,
                 )
             )
         pass_1, pass_2 = _DECODE_SDPA_KERNELS
@@ -1150,6 +1127,64 @@ def contiguous_causal_gathered_qsa_decode(
     return output.transpose(0, 2, 1, 3)
 
 
+def select_index_blocks(chunk_index_queries, pooled, ratio, block_budget, offset, complete_counts):
+    batch, chunk_tokens, _, indexer_head_dim = chunk_index_queries.shape
+    max_blocks = pooled.shape[1]
+    block_scores = _native_indexer_scores(
+        chunk_index_queries,
+        pooled,
+        head_dim=indexer_head_dim,
+        compress_ratio=ratio,
+        mask_q_offset=offset,
+    )
+    if block_scores is None:
+        block_scores = _portable_indexer_scores(
+            chunk_index_queries,
+            pooled,
+            indexer_head_dim,
+        )
+        valid_blocks = (
+            mx.arange(max_blocks)[None, None, :]
+            < complete_counts[..., None]
+        )
+        block_scores = mx.where(
+            valid_blocks,
+            block_scores,
+            mx.finfo(block_scores.dtype).min,
+        )
+
+    selected_width = min(max_blocks, block_budget)
+    canonical = mx.broadcast_to(
+        mx.arange(selected_width, dtype=mx.int32)[None, None],
+        (batch, chunk_tokens, selected_width),
+    )
+    chronological = True
+    if max_blocks > block_budget:
+        ranked = _native_topk_indices(block_scores, block_budget)
+        if ranked is None:
+            chronological = False
+            ranked = mx.argpartition(
+                block_scores,
+                kth=-block_budget,
+                axis=-1,
+            )[..., -block_budget:].astype(mx.int32)
+        selected_block_rows = mx.where(
+            (complete_counts <= block_budget)[..., None],
+            canonical,
+            ranked,
+        )
+    else:
+        selected_block_rows = canonical
+
+    # argpartition's top-k set is unordered. Restore checkpoint/dense
+    # token order before the portable gathered SDPA or the direct native
+    # kernel performs its FP32 online-softmax reduction. The native
+    # top-k already emits ascending block ids.
+    if not chronological:
+        selected_block_rows = mx.sort(selected_block_rows, axis=-1)
+    return selected_block_rows
+
+
 def contiguous_causal_gathered_qsa(
     queries: mx.array,
     keys: mx.array,
@@ -1168,8 +1203,10 @@ def contiguous_causal_gathered_qsa(
     apply_index_rope: IndexRoPE,
     pooled_index_keys: mx.array | None = None,
     query_chunk: int | None = None,
+    prepared_blocks: mx.array | None = None,
+    register_prefill: bool = False,
 ) -> mx.array:
-    """Run exact QSA over gathered K/V for one contiguous causal prompt.
+    """Run gathered QSA over K/V for one contiguous causal prompt.
 
     ``queries`` and ``keys`` must already carry their main-attention RoPE.
     ``index_queries`` must likewise be normalized and RoPE-rotated.  Raw
@@ -1283,61 +1320,43 @@ def contiguous_causal_gathered_qsa(
         complete_counts = visible_counts // ratio
 
         if max_blocks:
-            chunk_index_queries = index_queries[:, start:stop]
-            block_scores = _native_indexer_scores(
-                chunk_index_queries,
-                pooled,
-                head_dim=indexer_head_dim,
-                compress_ratio=ratio,
-                mask_q_offset=query_start + start,
-            )
-            if block_scores is None:
-                block_scores = _portable_indexer_scores(
-                    chunk_index_queries,
-                    pooled,
-                    indexer_head_dim,
-                )
-                valid_blocks = (
-                    mx.arange(max_blocks)[None, None, :]
-                    < complete_counts[..., None]
-                )
-                block_scores = mx.where(
-                    valid_blocks,
-                    block_scores,
-                    mx.finfo(block_scores.dtype).min,
-                )
-
             selected_width = min(max_blocks, block_budget)
-            canonical = mx.broadcast_to(
-                mx.arange(selected_width, dtype=mx.int32)[None, None],
-                (batch, chunk_tokens, selected_width),
-            )
-            chronological = True
-            if max_blocks > block_budget:
-                ranked = _native_topk_indices(block_scores, block_budget)
-                if ranked is None:
-                    chronological = False
-                    ranked = mx.argpartition(
-                        block_scores,
-                        kth=-block_budget,
-                        axis=-1,
-                    )[..., -block_budget:].astype(mx.int32)
-                selected_block_rows = mx.where(
-                    (complete_counts <= block_budget)[..., None],
-                    canonical,
-                    ranked,
+            selected_block_rows = (
+                prepared_blocks[:, start:stop]
+                if prepared_blocks is not None
+                else select_index_blocks(
+                    index_queries[:, start:stop],
+                    pooled,
+                    ratio,
+                    block_budget,
+                    query_start + start,
+                    complete_counts,
                 )
-            else:
-                selected_block_rows = canonical
-
-            # argpartition's top-k set is unordered. Restore checkpoint/dense
-            # token order before the portable gathered SDPA or the direct native
-            # kernel performs its FP32 online-softmax reduction. The native
-            # top-k already emits ascending block ids.
-            if not chronological:
-                selected_block_rows = mx.sort(selected_block_rows, axis=-1)
-
+            )
             selected_count = mx.minimum(complete_counts, block_budget)
+
+            if (
+                register_prefill
+                and num_query_heads == 16
+                and num_key_value_heads == 2
+                and head_dim == 256
+                and ratio == 4
+                and selected_block_rows.shape == (1, chunk_tokens, 512)
+                and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
+                and chunk_tokens >= _NATIVE_MAIN_MIN_ROWS
+                and query_start + start >= 2051
+                and is_m4_max()
+            ):
+                outputs.append(
+                    qsa_blocks.attend(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        selected_block_rows,
+                        query_start + start,
+                    )
+                )
+                continue
 
             nax_output = _nax_sparse_gqa_attention(
                 queries[:, :, start:stop],

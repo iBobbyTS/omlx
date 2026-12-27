@@ -476,3 +476,47 @@ def test_nax_route_fails_closed(monkeypatch):
     monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", boom)
     assert qsa_fast._nax_sparse_gqa_attention(q, k, k, sel, q_offset=4000) is None
     assert qsa_fast._NAX_QSA_MAIN_DISABLED is True
+
+
+@pytest.mark.parametrize("rows", [25, 64])
+def test_sparse_prompt_keeps_strided_kv_and_masks_the_incomplete_tail(
+    rows
+):
+    mx.random.seed(2967)
+    past = 2051
+    length = past + rows
+    queries = mx.random.normal((1, rows, 16, 256), dtype=mx.bfloat16).transpose(
+        0, 2, 1, 3
+    )
+    keys = mx.random.normal((1, length, 2, 256), dtype=mx.bfloat16).transpose(
+        0, 2, 1, 3
+    )
+    values = mx.random.normal((1, length, 2, 256), dtype=mx.bfloat16).transpose(
+        0, 2, 1, 3
+    )
+    blocks = mx.broadcast_to(mx.arange(512, dtype=mx.uint32), (1, rows, 512))
+    output = qsa_fast.qsa_blocks.attend(
+        queries, keys, values, blocks, past=past
+    )
+    packed = qsa_fast.qsa_blocks.attend(
+        mx.contiguous(queries),
+        mx.contiguous(keys),
+        mx.contiguous(values),
+        blocks,
+        past=past,
+    )
+    assert mx.array_equal(output, packed).item()
+    seen = mx.arange(past + 1, length + 1)[:, None]
+    ids = mx.arange(length)[None]
+    allowed = (ids < seen) & ((ids < 2048) | (ids >= seen // 4 * 4))
+    expected = mx.fast.scaled_dot_product_attention(
+        queries.astype(mx.float32),
+        keys.astype(mx.float32),
+        values.astype(mx.float32),
+        scale=256**-0.5,
+        mask=allowed,
+    ).transpose(0, 2, 1, 3)
+    relative = mx.linalg.norm(output.astype(mx.float32) - expected) / mx.linalg.norm(
+        expected
+    )
+    assert relative.item() < 0.01

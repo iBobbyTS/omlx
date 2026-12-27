@@ -18,7 +18,7 @@ import logging
 import math
 import time
 import weakref
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from statistics import median
 from types import SimpleNamespace
@@ -902,6 +902,9 @@ class _MtpState:
     # Boundary tokens need a one-row forward on a private cache.
     boundary_emit_pending: bool = False
 
+    prompt_rows: tuple | None = None
+    adaptive_prompt: bool = False
+
     # Context-copy proposer (greedy chain cycles), whether the pending drafts
     # came from it rather than the MTP head, and whether this cycle rebuilt
     # its index (a one-off host cost the depth controller must not time as
@@ -1353,7 +1356,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
         )
         _set_singleton_mrope_delta(row)
         if shared is None:
-            _post_init_mtp(row)
+            _post_init_mtp(row, batched=True)
         else:
             logits, hidden, offsets, captured = shared
             _post_init_mtp(
@@ -1365,6 +1368,7 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
                     _slice_captured(captured, idx),
                 ),
                 priming_offset=offsets[idx],
+                batched=True,
             )
         state = getattr(row, "_omlx_mtp_state", None)
         if not _mtp_state_valid_for_batch(row, state):
@@ -1837,7 +1841,7 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     return token, ids.reshape(-1).astype(mx.int32), logq
 
 
-# Draft chains score each step's whole vocabulary with a 3-bit copy of the
+# Sampled chains score the whole vocabulary with a low-bit copy of the
 # lm_head and rescore only its best candidates with the real weights. On
 # code, the coarse top-64 holds 99.8% of the exact top-20 (Flash-Next: 91% at
 # 2 bits), and a step reads about 30-60% fewer bytes.
@@ -1886,6 +1890,43 @@ class _CoarseDraftHead:
         )
         exact = exact.astype(mx.float32)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
+
+
+def _prompt_rows(head, tokens):
+    import mlx.core as mx
+
+    vocab = _head_vocab(head)
+    extras = [int(token) for token in tokens[-8192:] if 16384 <= token < vocab]
+    bands = Counter(token // 4096 for token in extras if 90112 <= token < 248000)
+    chosen = set(extras)
+    chosen.update(range(248000, vocab))
+    for band, _ in bands.most_common(6):
+        chosen.update(range(band * 4096, min((band + 1) * 4096, vocab)))
+    ids = mx.array([*range(16384), *sorted(chosen)], dtype=mx.int32)
+    return ids, _head_rows(head, ids)
+
+
+_FIRST_DRAFT_LOG_MIN = math.log(0.38)
+_PREFIX_LOG_MIN = math.log(0.62)
+_CONTINUE_LOG_MIN = math.log(0.84)
+
+
+def _prompt_draft(head, source, rows, *, with_score=False):
+    import mlx.core as mx
+
+    ids, weights = rows
+    scores = mx.quantized_matmul(
+        source[:, -1, :],
+        *weights,
+        transpose=True,
+        group_size=head.group_size,
+        bits=head.bits,
+    )
+    token = mx.take(ids, mx.argmax(scores, axis=-1))
+    if not with_score:
+        return token
+    values = scores.astype(mx.float32)
+    return token, mx.max(values, axis=-1) - mx.logsumexp(values, axis=-1)
 
 
 def _head_rows(head, rows):
@@ -2074,6 +2115,7 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
     coarse = _COARSE_HEADS.get(id(head))
     if coarse is None:
         _quantize_mtp_fc(mtp)
+        bits = 2 if getattr(lang, "_omlx_prompt_drafts", False) else _COARSE_HEAD_BITS
         rows = _head_vocab(head)
         parts = []
         for start in range(0, rows, 16384):
@@ -2084,20 +2126,28 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
                 bits=head.bits,
             )
             part = mx.quantize(
-                weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
+                weight, group_size=_COARSE_HEAD_GROUP, bits=bits
             )
             mx.eval(part)
             parts.append(part)
-        coarse = nn.QuantizedLinear(
-            int(weight.shape[1]),
-            rows,
-            bias=False,
-            group_size=_COARSE_HEAD_GROUP,
-            bits=_COARSE_HEAD_BITS,
-        )
+        if getattr(lang, "_omlx_prompt_drafts", False):
+            # All weights come from the checkpoint. Random initialization would
+            # displace the first seeded request's sampling stream.
+            coarse = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+            nn.Module.__init__(coarse)
+            coarse.group_size, coarse.bits, coarse.mode = _COARSE_HEAD_GROUP, bits, "affine"
+        else:
+            coarse = nn.QuantizedLinear(
+                int(weight.shape[1]),
+                rows,
+                bias=False,
+                group_size=_COARSE_HEAD_GROUP,
+                bits=bits,
+            )
         coarse.weight, coarse.scales, coarse.biases = (
             mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
         )
+        coarse.freeze()
         mx.eval(coarse.parameters())
         _COARSE_HEADS[id(head)] = coarse
         # The copy lives as long as its model.
@@ -3364,9 +3414,9 @@ def _chain_next_drafts(
     the persistent head cache stays committed-only.
 
     Populates ``state.drafts`` / ``draft_lps`` / ``draft_accept_lps`` and
-    advances ``state.hist_offset`` by n. All arrays are dispatched with
-    ``mx.async_eval`` and stay lazy on the host; the next verify cycle's
-    single sync resolves them.
+    advances ``state.hist_offset`` by n. Adaptive prompt drafts read one
+    confidence per proposed position. Other drafts stay lazy on the host
+    until verification.
     """
     import mlx.core as mx
 
@@ -3412,6 +3462,17 @@ def _chain_next_drafts(
     draft_procs = _live_processors(procs, depth)
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
     coarse = _coarse_draft_head(model) if 0 < sparse_k <= 32 else None
+    prompt_draft = (
+        depth > 0
+        and draft_procs is None
+        and _is_greedy(gen_batch)
+        and getattr(_mtp_language_model(model), "_omlx_prompt_drafts", False)
+    )
+    if prompt_draft:
+        lang = _mtp_language_model(model)
+        coarse = _CoarseDraftHead(lang, _mtp_module(lang), None)
+        if state.prompt_rows is None:
+            state.prompt_rows = _prompt_rows(lang.lm_head, gen_batch.tokens[0])
     n = committed.shape[0]
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
@@ -3444,14 +3505,33 @@ def _chain_next_drafts(
     snap = _snap_snapshotable(draft_procs)
 
     sparse_ids: List[Any] = []
+    score_prefix = state.adaptive_prompt and coarse is not None
+    log_mass = 0.0
     for j in range(depth):
-        if coarse is not None:
-            # Emitted drafts then report the target's own log-probabilities.
+        if prompt_draft:
+            if score_prefix:
+                tok, score = _prompt_draft(
+                    coarse.lang.lm_head, source, state.prompt_rows, with_score=True
+                )
+                mx.async_eval(tok, h, score)
+            else:
+                tok = _prompt_draft(coarse.lang.lm_head, source, state.prompt_rows)
+        elif coarse is not None:
             cand_ids, cand_lp = coarse.candidates(source)
+            if score_prefix:
+                score = mx.max(cand_lp)
+        if score_prefix:
+            # The decision to include a position may not depend on its random draw.
+            log_mass += score.item()
+            if log_mass < (_FIRST_DRAFT_LOG_MIN if j == 0 else _PREFIX_LOG_MIN):
+                break
+            if log_mass < _CONTINUE_LOG_MIN:
+                depth = j + 1
+        if coarse is not None and not prompt_draft:
             tok, ids, accept_lp = _sample_candidates_fused(sampler, cand_lp, sparse_k)
             tok = mx.take(cand_ids.reshape(-1), tok)
             sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
-        else:
+        elif coarse is None:
             logits_2d = logits[:, -1, :]
             if draft_procs is not None and prev_buf is not None:
                 prev = mx.concatenate(
@@ -3468,11 +3548,13 @@ def _chain_next_drafts(
             draft_lps.append(lp_2d.squeeze(0))
         tok = _ensure_uint32(tok)
         draft_toks.append(tok)
-        draft_accept_lps.append(accept_lp.squeeze(0))
+        if not prompt_draft:
+            draft_accept_lps.append(accept_lp.squeeze(0))
         if j + 1 == depth:
             break
         # Start this step on the GPU while the host encodes the next one.
-        mx.async_eval(tok, h)
+        if not (score_prefix and prompt_draft):
+            mx.async_eval(tok, h)
         if coarse is None:
             logits, head_hidden = model.mtp_forward(
                 h,
@@ -3517,7 +3599,9 @@ def _chain_next_drafts(
 # ---------------------------------------------------------------------------
 
 
-def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
+def _post_init_mtp(
+    gen_batch: Any, *, verify_result=None, priming_offset=None, batched=False
+) -> None:
     """Bridge from standard ``__init__``'s ``_step()`` into PR 990's cycle 1.
 
     State on entry (after standard ``__init__``):
@@ -3604,7 +3688,20 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             gen_batch._omlx_mtp_state = state
             mx.random.seed(seed)
             return
-        if depth > 1 and not _mtp_depth_fixed(gen_batch.model):
+        adaptive = depth > 1 and not _mtp_depth_fixed(gen_batch.model)
+        singleton = adaptive and sync is None and drafter is None and not batched
+        if singleton and not _is_greedy(gen_batch):
+            # Keep the sampling budget on this request, including when it resumes.
+            limit = getattr(_mtp_language_model(gen_batch.model), "_omlx_mtp_sample_limit", depth)
+            depth = min(depth, limit)
+            state.depth = depth
+        state.adaptive_prompt = (
+            singleton
+            and not procs
+            and getattr(_mtp_language_model(gen_batch.model), "_omlx_prompt_drafts", False)
+            and (_is_greedy(gen_batch) or 0 < _sparse_top_k(sampler) <= 32)
+        )
+        if adaptive and not state.adaptive_prompt:
             factory = getattr(
                 _dspark_host(gen_batch.model), "make_mtp_depth_controller", None
             )
@@ -4580,7 +4677,9 @@ def _context_copy_drafts(
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
+        # Keep copies on the short fused path when expert slots are limited.
+        lang = _mtp_language_model(gen_batch.model)
+        return copier.propose(min(room, getattr(lang, "_omlx_copy_room", room)))
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=room)
         if len(copied) > block:
@@ -4636,9 +4735,8 @@ def _run_verify_cycle_chain(
 
     Verify ``[next_main, d1..dk]`` in a single backbone forward with
     ``n_confirmed=1``. Greedy acceptance is computed in-graph, so the whole
-    cycle costs exactly ONE host sync (a ~2k-int ``tolist``); the next draft
-    chain is dispatched with ``mx.async_eval`` and resolves inside the next
-    cycle's sync. Emits ``m + 1`` tokens per cycle (m = accepted drafts, plus
+    verifier takes a single host sync. Adaptive Lightning MTP can inspect
+    candidate scores separately when planning the following draft chain. Emits ``m + 1`` tokens per cycle (m = accepted drafts, plus
     bonus on full accept or the verify-position correction on reject).
     """
     import time

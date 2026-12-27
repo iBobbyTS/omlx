@@ -29,6 +29,8 @@ from functools import cache
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.utils.hardware import is_m4_max
+
 from .moe_verify_gather import _GROUP_SIZES, _HEADER, qmv_fast_layout
 
 logger = logging.getLogger(__name__)
@@ -537,6 +539,12 @@ def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
     return plans[key]
 
 
+_M4_VOCAB_TILES = {
+    3: (3, 4), 4: (4, 4), 5: (5, 2), 6: (6, 2),
+    7: (7, 2), 8: (4, 4), 9: (3, 4), 16: (4, 4),
+}
+
+
 def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     """``linear(x)`` for ``x`` of shape [..., K], each row with one-row arithmetic.
 
@@ -550,6 +558,18 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         rows *= size
     if rows <= 1:
         return linear(x)
+    if (
+        linear.weight.shape[0] == 248320
+        and x.shape[-1] == 2048
+        and x.dtype == mx.bfloat16
+        and linear.bits == 6
+        and linear.group_size == 64
+        and rows in _M4_VOCAB_TILES
+        and is_m4_max()
+    ):
+        result = quantized_linears_tiled((linear,), x, *_M4_VOCAB_TILES[rows], unrolled=True)
+        if result is not None:
+            return result[0]
     flat = x.reshape(rows, x.shape[-1])
     plan = _plan(linear, x, rows)
     if plan is None:

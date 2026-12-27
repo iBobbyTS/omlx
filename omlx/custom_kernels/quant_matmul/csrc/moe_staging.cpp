@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Bounded expert read buffers; only owner threads allocate or hand off to MLX.
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/array.h>
+#include <array>
+#include <atomic>
+#include <climits>
+#include <dispatch/dispatch.h>
+#include <system_error>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/vector.h>
 #include <mlx/array.h>
@@ -18,6 +25,105 @@ namespace mx = mlx::core;
 
 namespace omlx::moe_staging {
 namespace {
+
+using Destination = nb::ndarray<nb::numpy, uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using Mapped = nb::ndarray<nb::numpy, const uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using Source = std::array<int64_t, 3>;
+using Placement = std::array<int, 2>;
+
+struct SlotBatch {
+  struct Column {
+    int fd;
+    int64_t offset;
+    size_t bytes;
+    uint8_t* base;
+    size_t stride;
+    const uint8_t* mapped;
+  };
+  std::array<Column, 9> columns;
+  const Placement* requests;
+  std::atomic<int> error{0};
+
+  static void load(void* opaque, size_t index) {
+    auto& batch = *static_cast<SlotBatch*>(opaque);
+    if (batch.error.load(std::memory_order_relaxed)) return;
+    const auto& field = batch.columns[index % 9];
+    const auto& request = batch.requests[index / 9];
+    auto* address = field.base + request[1] * field.stride;
+    if (field.mapped) {
+      std::memcpy(address, field.mapped + request[0] * field.bytes, field.bytes);
+      return;
+    }
+    const auto offset = field.offset + request[0] * field.bytes;
+    size_t done = 0;
+    while (done < field.bytes) {
+      const auto n = ::pread(field.fd, address + done, field.bytes - done, offset + done);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        batch.error.store(n < 0 ? errno : EIO);
+        return;
+      }
+      done += static_cast<size_t>(n);
+    }
+  }
+};
+
+// Each destination is a flat writable byte view of an existing Metal buffer.
+// Gate and up occupy the first and second halves of the same slot.
+void read_stacked(const std::vector<Source>& src, const std::vector<Destination>& dst,
+                  const std::vector<Placement>& moves, int capacity, int experts,
+                  const std::vector<Mapped>& mapped) {
+  if (src.size() != 9 || dst.size() != 6 || capacity <= 0 ||
+      (!mapped.empty() && mapped.size() != src.size()) ||
+      experts <= 0 || experts > 256 || capacity > experts || moves.size() > size_t(capacity))
+    throw std::invalid_argument("Invalid expert transfer geometry.");
+  for (size_t i = 0; i < dst.size(); ++i) {
+    const auto first = reinterpret_cast<uintptr_t>(dst[i].data());
+    for (size_t j = 0; j < i; ++j) {
+      const auto other = reinterpret_cast<uintptr_t>(dst[j].data());
+      if (first < other + dst[j].size() && other < first + dst[i].size())
+        throw std::invalid_argument("Overlapping expert destination buffers.");
+    }
+  }
+  SlotBatch batch;
+  batch.requests = moves.data();
+  std::vector<bool> occupied(capacity);
+  for (auto [id, slot] : moves) {
+    if (id < 0 || id >= experts || slot < 0 || slot >= capacity || occupied[slot])
+      throw std::invalid_argument("Invalid or duplicate expert destination.");
+    occupied[slot] = true;
+  }
+  for (size_t i = 0; i < src.size(); ++i) {
+    auto [fd, start, n] = src[i];
+    const auto& output = dst[i < 6 ? i % 3 : i - 3];
+    if (fd < 0 || fd > INT_MAX || n <= 0 || start < 0 ||
+        n > (INT64_MAX - start) / experts ||
+        size_t(n) > output.size() / capacity ||
+        output.size() / capacity != size_t(n) * (i < 6 ? 2 : 1) ||
+        output.size() % capacity != 0)
+      throw std::invalid_argument("Incompatible stacked expert field.");
+    auto* base = output.data() + (i >= 3 && i < 6 ? n : 0);
+    const uint8_t* input = nullptr;
+    if (!mapped.empty()) {
+      if (mapped[i].size() != size_t(n) * experts)
+        throw std::invalid_argument("Invalid mapped expert field.");
+      input = mapped[i].data();
+      const auto first = reinterpret_cast<uintptr_t>(input);
+      for (const auto& target : dst) {
+        const auto address = reinterpret_cast<uintptr_t>(target.data());
+        if (first < address + target.size() && address < first + mapped[i].size())
+          throw std::invalid_argument("Overlapping expert input and output.");
+      }
+    }
+    batch.columns[i] = {int(fd), start, size_t(n), base, output.size() / capacity, input};
+  }
+  {
+    nb::gil_scoped_release release;
+    dispatch_apply_f(moves.size() * 9, DISPATCH_APPLY_AUTO, &batch, &SlotBatch::load);
+  }
+  if (const int error = batch.error.load())
+    throw std::system_error(error, std::generic_category(), "Expert slot read");
+}
 
 struct Slot {
   mx::allocator::Buffer buffer;
@@ -111,6 +217,9 @@ struct Pool {
 
 void register_bindings(nb::module_& parent) {
   auto m = parent.def_submodule("moe_staging", "Bounded expert read buffers");
+  m.def("read_stacked", &read_stacked, nb::arg("sources"), nb::arg("buffers").noconvert(),
+        nb::arg("moves"), nb::arg("capacity"), nb::arg("experts"),
+        nb::arg("mapped").noconvert() = std::vector<Mapped>{});
   nb::class_<Lease>(m, "Lease");
   nb::class_<Pool>(m, "Pool")
       .def(nb::init<const std::vector<size_t>&>())

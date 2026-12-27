@@ -1173,9 +1173,18 @@ class PagedCacheManager(CacheManager):
             tails[tail_hash] = token_count
             if shared:
                 self._shared_tails.add(tail_hash)
+            capacity = _TAIL_INDEX_PER_PARENT
+            manager = self._paged_ssd_cache_manager
+            if parent_hash is None and manager is not None and len(tails) > capacity:
+                resident = manager.resident_root_hashes()
+                if resident is not None:
+                    for stale in tails.keys() - resident:
+                        del tails[stale]
+                        self._shared_tails.discard(stale)
+                    capacity = max(capacity, len(resident))
             while len(tails) > _TAIL_INDEX_PER_PARENT:
                 shared = [h for h in tails if h in self._shared_tails]
-                if len(tails) - len(shared) > _TAIL_INDEX_PER_PARENT:
+                if len(tails) - len(shared) > capacity:
                     victim = next(h for h in tails if h not in self._shared_tails)
                 elif len(shared) > _TAIL_INDEX_PER_PARENT // 2:
                     victim = shared[0]

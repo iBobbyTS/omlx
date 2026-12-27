@@ -1707,3 +1707,42 @@ def test_batch_gather_rows_below_the_crossover_keep_the_dense_path(monkeypatch):
         pair.attention._gathered_batch_paddings(x, mask, pair.fast, None, None, False)
         is None
     )
+
+
+@pytest.mark.skipif(not language.is_m4_max(), reason="M4 Max attention layout")
+@pytest.mark.parametrize(
+    "past,rows", [(2051, 2), (4097, 5), (8192, 2), (16384, 5), (32768, 4), (65536, 4)]
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_partition_decode_preserves_visible_rows_with_reserved_or_strided_cache(
+    past, rows, strided
+):
+    packed = language.qsa_partition
+    mx.random.seed(743)
+    end = past + rows
+    q = mx.random.normal((1, rows, 16, 256), dtype=mx.bfloat16).transpose(0, 2, 1, 3)
+    index = mx.random.normal((1, 4, rows, 128), dtype=mx.bfloat16)
+    pooled = mx.random.normal((1, end // 4, 128), dtype=mx.bfloat16)
+    if strided:
+        kv = mx.random.normal((1, 2, end, 512), dtype=mx.bfloat16)
+        k, v = kv[..., ::2], kv[..., 1::2]
+    else:
+        kv = mx.random.normal((2, 2, end + 9, 256), dtype=mx.bfloat16)
+        k, v = kv[:1, :, :end], kv[1:, :, :end]
+    parts = packed.partitions(past, rows)
+    bits = packed.packed_mask(index, pooled, past, parts)
+    result = packed.attend(q, k, v, bits, 1 / 16, parts)
+    words = np.asarray(bits)
+    for i in range(rows):
+        n = past + i + 1
+        ids = np.arange(n)
+        flags = (
+            words[i, (ids % parts) // 4, ids // parts // 32] >> (ids // parts % 32)
+        ) & 1
+        mask = mx.array(flags.astype(bool))[None, None, None]
+        expected = mx.fast.scaled_dot_product_attention(
+            q[:, :, i : i + 1], k[:, :, :n], v[:, :, :n], mask=mask, scale=1 / 16
+        )
+        assert mx.array_equal(
+            result[:, :, i : i + 1].view(mx.uint16), expected.view(mx.uint16)
+        ).item()

@@ -99,8 +99,8 @@ public:
 
     const int gqa = q.shape(1) / k.shape(1);
     constexpr int dim = 256;
-    constexpr int wm = 2;
-    constexpr int hpad = 16;
+    const int wm = gqa == 8 ? 1 : 2;
+    const int hpad = 8 * wm;
 
     out.set_data(allocator::malloc(out.nbytes()));
     Qwen4QSASparseGQAParams params{

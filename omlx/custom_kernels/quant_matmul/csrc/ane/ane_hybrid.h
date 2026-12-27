@@ -60,6 +60,9 @@ private:
   explicit AneLinearModel(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 
+  friend mlx::core::array ane_parallel(
+      const mlx::core::array &, const std::shared_ptr<AneLinearModel> &,
+      std::vector<mlx::core::array>, int);
   friend std::shared_ptr<AneLinearModel> ane_compile_program(
       const std::string &, const mlx::core::array &, int, int, int);
   friend class AneLinearBankBuilder;
@@ -89,7 +92,7 @@ private:
 // [start, stop), which lets the split-ladder retry without the fp32 sources.
 class AneLinearBankBuilder {
 public:
-  explicit AneLinearBankBuilder(int sequence_length);
+  explicit AneLinearBankBuilder(int sequence_length, bool fp16 = false);
   ~AneLinearBankBuilder();
   AneLinearBankBuilder(const AneLinearBankBuilder &) = delete;
   AneLinearBankBuilder &operator=(const AneLinearBankBuilder &) = delete;
@@ -167,6 +170,9 @@ mlx::core::array ane_cpu_fp16_affine_qmm_t(
 std::shared_ptr<AneLinearModel> ane_compile_fp16_linear(
     const mlx::core::array &weight, int sequence_length);
 
+mlx::core::array ane_parallel(
+    const mlx::core::array &x, const std::shared_ptr<AneLinearModel> &model,
+    std::vector<mlx::core::array> independent, int category);
 mlx::core::array ane_planar(const mlx::core::array &x,
     const std::shared_ptr<AneLinearModel> &model);
 std::shared_ptr<AneLinearModel> ane_compile_program(

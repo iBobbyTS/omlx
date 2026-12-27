@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import copy
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
+from mlx_lm.generate import wired_limit
 from mlx_lm.models.switch_layers import (
     QuantizedSwitchLinear,
     SwitchGLU,
@@ -48,7 +52,7 @@ from mlx_vlm.models.switch_layers import (
 )
 
 from ..scheduler import _sync_and_clear_cache
-from . import moe_verify_gather
+from . import moe_expert_offload, moe_verify_gather
 from .m5_gather_qmm import fused_gate_up_activation
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
@@ -125,6 +129,11 @@ def _fuse_one(switch_mlp: Any) -> None:
         fused["bias"] = mx.concatenate([gate["bias"], up["bias"]], axis=-1)
     mx.eval(list(fused.values()))
 
+    _attach_fused(switch_mlp, fused)
+
+
+def _attach_fused(switch_mlp, fused):
+    gate, up = switch_mlp.gate_proj, switch_mlp.up_proj
     # Reuse the gate module as the fused container so quant params and
     # frozen state carry over; dropping gate_proj/up_proj frees the
     # original buffers.
@@ -332,6 +341,46 @@ def _ensure_call_patch() -> None:
     _CALL_PATCHED = True
 
 
+@contextmanager
+def prefetch_resident_experts(model, path):
+    """Read stacked affine experts directly into their final fused layout."""
+    expected = len(model.language_model.model.layers) + len(model.mtp.layers)
+    tables = moe_expert_offload.resident_expert_tables(model, path, expected)
+    if not tables or any(
+        type(glu) is not VLMSwitchGLU or not _can_fuse(glu) for glu, _ in tables
+    ):
+        yield False
+        return
+    with wired_limit(model), ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="omlx-expert-load"
+    ) as pool:
+        reads = [table.submit_full_read(pool) for _, table in tables]
+        # Exclude the original lazy tables and keep vision on its first-use stream.
+        experts = {id(a) for glu, _ in tables for _, a in tree_flatten(glu)}
+        other = [
+            array
+            for key, array in tree_flatten(model)
+            if isinstance(array, mx.array)
+            and not key.startswith("vision_tower.")
+            and id(array) not in experts
+        ]
+        mx.async_eval(other)
+        yield True
+        for read in reads:
+            read.result()
+        _ensure_call_patch()
+        _ensure_vlm_verify_patch()
+        fields = ("weight", "scales", "biases")
+        for glu, table in tables:
+            for field, array in zip(fields, table.resident["down_proj"], strict=True):
+                glu.down_proj[field] = array
+            fused = dict(zip(fields, table.resident["gate_up"], strict=True))
+            _attach_fused(glu, fused)
+    logger.info(
+        "Qwen4 resident expert tables loaded directly: %d layers", len(tables)
+    )
+
+
 def apply_qwen35_moe_gate_up_fusion(model: Any) -> int:
     """Fuse gate+up expert projections on a supported loaded MoE model.
 
@@ -367,4 +416,4 @@ def apply_qwen35_moe_gate_up_fusion(model: Any) -> int:
     return len(targets)
 
 
-__all__ = ["apply_qwen35_moe_gate_up_fusion"]
+__all__ = ["apply_qwen35_moe_gate_up_fusion", "prefetch_resident_experts"]

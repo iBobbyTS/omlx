@@ -41,7 +41,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 import numpy as np
+from mlx.utils import tree_flatten
 
+from .. import engine_core
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import (
     clean_special_tokens,
@@ -63,7 +65,7 @@ from ..model_settings import (
 )
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
-from ..patches import qwen35_packed_linear
+from ..patches import qwen35_moe_gate_up, qwen35_packed_linear, qwen4_ane_prefill
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
@@ -85,6 +87,8 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..utils import model_loading
+from ..utils.hardware import is_m4_max
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
@@ -1274,9 +1278,8 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
 
 
 @contextlib.contextmanager
-def _remap_nested_visual_on_load(model_dir: Path):
-    """Remap ``language_model.model.visual.*`` → ``vision_tower.*`` during
-    ``load_model`` for MLX-format models where sanitize is skipped.
+def _prepare_vlm_weights_on_load(model_dir: Path, settings):
+    """Remap nested vision weights and stage resident Qwen4 experts during load.
 
     mlx-vlm's ``load_model`` skips ``Model.sanitize`` when the safetensors
     metadata declares ``format=mlx``. oQ output is MLX-format, so the
@@ -1289,8 +1292,10 @@ def _remap_nested_visual_on_load(model_dir: Path):
     import mlx_vlm.utils as _vu
 
     original_load_model = _vu.load_model
+    staged = False
 
     def _patched_load_model(model_path, lazy=False, **kwargs):
+        nonlocal staged
         import mlx.nn as _nn
 
         orig_load_weights = _nn.Module.load_weights
@@ -1315,15 +1320,38 @@ def _remap_nested_visual_on_load(model_dir: Path):
 
         _nn.Module.load_weights = _remapping_load_weights
         try:
-            return original_load_model(model_path, lazy, **kwargs)
+            model = original_load_model(model_path, lazy, **kwargs)
         finally:
             _nn.Module.load_weights = orig_load_weights
+        if (
+            lazy
+            and getattr(settings, "qwen35_ane_prefill_enabled", False)
+            and Path(model_path) == model_dir
+            and _read_config_model_type(model_dir) == "qwen4_moe"
+            and not getattr(settings, "activation_fp16_enabled", False)
+            and not getattr(settings, "lora_adapter", None)
+            and getattr(settings, "moe_gate_up_fusion_enabled", True) is not False
+            and set(model) == {"vision_tower", "language_model", "mtp"}
+            and is_m4_max()
+            and qwen4_ane_prefill.supports_pipeline(model, settings)
+        ):
+            staged = loading.enter_context(
+                qwen35_moe_gate_up.prefetch_resident_experts(model, model_dir)
+            )
+        return model
 
-    _vu.load_model = _patched_load_model
-    try:
-        yield
-    finally:
-        _vu.load_model = original_load_model
+    def prepare_tokenizer(processor):
+        if not staged:
+            return None
+        install_segment_chat(processor)
+        return copy.deepcopy(processor.tokenizer)
+
+    with contextlib.ExitStack() as loading:
+        _vu.load_model = _patched_load_model
+        try:
+            yield prepare_tokenizer
+        finally:
+            _vu.load_model = original_load_model
 
 
 # Models that only support a single image per request
@@ -1790,6 +1818,8 @@ class VLMBatchedEngine(BaseEngine):
         self._prefill_eviction_callback = prefill_eviction_callback
 
         self._vlm_model = None
+        self._vision_loader = None
+        self._mapped_input_bytes = 0
         self._processor = None
         self._prefill_helper: PrefillHelperManager | None = None
         # Set after load for checkpoints that take native video input.
@@ -2043,6 +2073,60 @@ class VLMBatchedEngine(BaseEngine):
             logger.debug(f"OCR stop token IDs resolved: {ids}")
         return ids
 
+    def deferred_weight_bytes(self) -> int:
+        """Weight payload not held by MLX at unload, excluded only from settlement."""
+        if self._vision_loader is None:
+            return self._mapped_input_bytes
+        vision = tree_flatten(self._vlm_model.vision_tower.parameters())
+        return self._mapped_input_bytes + sum(a.nbytes for _, a in vision)
+
+    def _materialize_vlm_state(self) -> None:
+        self._vision_loader = None
+        self._mapped_input_bytes = 0
+        model = self._vlm_model
+        settings = self._model_settings
+        if (
+            self.model_type == "qwen4_moe"
+            and getattr(settings, "mtp_enabled", False)
+            and getattr(settings, "qwen4_ple_ssd_offload", False)
+            and not getattr(settings, "activation_fp16_enabled", False)
+            and not getattr(settings, "lora_adapter", None)
+            and isinstance(model, dict)
+            and set(model) == {"vision_tower", "language_model", "mtp"}
+        ):
+            if (
+                getattr(self, "_moe_offload_wrapped", 0) in (40, 41)
+                and qwen4_ane_prefill.supports_mapped_decode(model, settings)
+            ):
+                ple = model.language_model.model.layers[1].ple.ple_embedding
+                self._mapped_input_bytes = ple.ngram_embedding.map_input_tokens(
+                    model.language_model
+                )
+                if self._mapped_input_bytes:
+                    logger.info("Qwen4 token embeddings use the existing PLE mapping")
+            model_loading.materialize_lazy_state(model.language_model)
+            model_loading.materialize_lazy_state(model.mtp)
+            self._vision_loader = threading.current_thread()
+            logger.info("Qwen4 vision weights deferred until media input")
+            return
+        model_loading.materialize_lazy_state(model)
+
+    def _ensure_vision_state(self) -> None:
+        # Lazy arrays must be evaluated on their original MLX stream.
+        def materialize():
+            if self._vision_loader is None:
+                return
+            if self._vision_loader is not threading.current_thread():
+                raise RuntimeError("Qwen4 vision loader thread changed")
+            model_loading.materialize_lazy_state(self._vlm_model.vision_tower)
+            self._vision_loader = None
+            logger.info("Qwen4 vision weights ready on the loader stream")
+
+        if self._vision_loader is threading.current_thread():
+            materialize()
+        else:
+            engine_core.get_mlx_executor().submit(materialize).result()
+
     async def start(self) -> None:
         """Load VLM model and processor via mlx-vlm, create engine with VLMModelAdapter."""
         if self._loaded:
@@ -2074,7 +2158,10 @@ class VLMBatchedEngine(BaseEngine):
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
+        prepared_tokenizer = None
+
         def _load_vlm_sync():
+            nonlocal prepared_tokenizer
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()
             apply_gemma4_audio_patch()
@@ -2087,7 +2174,9 @@ class VLMBatchedEngine(BaseEngine):
                 ),
                 _force_minimax_m3_moe_sanitize_on_load(Path(self._model_name)),
                 _force_qwen4_exp_sanitize_on_load(Path(self._model_name)),
-                _remap_nested_visual_on_load(Path(self._model_name)),
+                _prepare_vlm_weights_on_load(
+                    Path(self._model_name), self._model_settings
+                ) as prepare_tokenizer,
                 _transpose_qwen35_mlx_vision_patch_embed_on_load(
                     Path(self._model_name)
                 ),
@@ -2202,13 +2291,14 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_name,
                         **load_kwargs,
                     )
+                    prepared_tokenizer = prepare_tokenizer(loaded[1])
                     return loaded
 
         loop = asyncio.get_running_loop()
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
-        if self.model_type == "qwen4_moe":
+        if self.model_type == "qwen4_moe" and prepared_tokenizer is None:
             install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
@@ -2262,6 +2352,7 @@ class VLMBatchedEngine(BaseEngine):
                 releasable_moe_offload_bytes,
                 release_moe_offload_slots,
                 restore_moe_offload_slots,
+                share_qwen4_mtp_experts,
             )
 
             fraction = float(
@@ -2271,16 +2362,19 @@ class VLMBatchedEngine(BaseEngine):
                     0.25,
                 )
             )
-            # glm5_next Lightning MTP: the draft head's experts stay resident
-            # while the backbone streams (run_in_executor takes no kwargs,
-            # so bind with partial).
+            shared_draft = (
+                self.model_type == "qwen4_moe"
+                and share_qwen4_mtp_experts(self._model_name, self._model_settings)
+                and qwen4_ane_prefill.supports_mapped_decode(self._vlm_model, self._model_settings)
+            )
             moe_offload_wrapped = await loop.run_in_executor(
                 get_mlx_executor(),
                 functools.partial(
                     apply_moe_expert_offload,
-                    mtp_resident=bool(
+                    mtp_resident=not shared_draft and bool(
                         getattr(self._model_settings, "mtp_enabled", False)
                     ),
+                    shared_draft=shared_draft,
                 ),
                 self._vlm_model,
                 self._model_name,
@@ -2308,20 +2402,12 @@ class VLMBatchedEngine(BaseEngine):
                 )
         self._moe_offload_wrapped = moe_offload_wrapped
 
-        # Materialize lazy buffers (RoPE freqs, vision/audio towers) on the
-        # loader thread so per-engine inference threads can read them (#1304).
-        from ..utils.model_loading import (
-            apply_activation_fp16,
-            materialize_lazy_state,
-        )
-
-        await loop.run_in_executor(
-            get_mlx_executor(), materialize_lazy_state, self._vlm_model
-        )
+        # Lazy buffers must be evaluated on their own loader stream (#1304).
+        await loop.run_in_executor(get_mlx_executor(), self._materialize_vlm_state)
 
         await loop.run_in_executor(
             get_mlx_executor(),
-            apply_activation_fp16,
+            model_loading.apply_activation_fp16,
             self._vlm_model,
             self._model_settings,
         )
@@ -2356,7 +2442,16 @@ class VLMBatchedEngine(BaseEngine):
         # MoE layer instead of 3 (issue #2238). Bit-exact; also swaps the
         # mlx-vlm target-verify helper for a fused-aware version. Runs on
         # the MLX executor because it rewrites weights in place.
-        if getattr(self, "_moe_offload_wrapped", 0):
+        offloaded_qwen4 = (
+            self.model_type == "qwen4_moe"
+            and self._moe_offload_wrapped in (40, 41)
+            and qwen4_ane_prefill.supports_mapped_decode(self._vlm_model, self._model_settings)
+        )
+        if offloaded_qwen4:
+            await loop.run_in_executor(
+                get_mlx_executor(), qwen4_ane_prefill.prepare_mapped_decode, self._vlm_model, caches
+            )
+        if getattr(self, "_moe_offload_wrapped", 0) and not offloaded_qwen4:
             logger.info(
                 "moe expert offload active (%d layers): skipping gate/up "
                 "fusion on the VLM path",
@@ -2402,6 +2497,14 @@ class VLMBatchedEngine(BaseEngine):
 
             await loop.run_in_executor(
                 get_mlx_executor(), configure_qwen4_ane_shared, self._vlm_model
+            )
+        elif (
+            ane_on
+            and self.model_type in {"qwen4_moe", "qwen4_exp"}
+            and qwen4_ane_prefill.supports_pipeline(self._vlm_model, self._model_settings)
+        ):
+            ane_count = await loop.run_in_executor(
+                get_mlx_executor(), qwen4_ane_prefill.enable_pipeline, self._vlm_model, self._model_settings
             )
         elif ane_on and ane_prefill_backend(self.model_type) == "qwen":
             ane_fraction = ane_prefill_fraction(
@@ -2588,7 +2691,9 @@ class VLMBatchedEngine(BaseEngine):
         # Sharing a Rust tokenizer backend with the executor's padded calls
         # causes "RuntimeError: Already borrowed".
         # See: https://github.com/huggingface/tokenizers/issues/537
-        if hasattr(self._processor, "tokenizer"):
+        if prepared_tokenizer is not None:
+            self._tokenizer = prepared_tokenizer
+        elif hasattr(self._processor, "tokenizer"):
             self._tokenizer = copy.deepcopy(self._processor.tokenizer)
         else:
             self._tokenizer = copy.deepcopy(self._processor)
@@ -2623,6 +2728,23 @@ class VLMBatchedEngine(BaseEngine):
             else SchedulerConfig()
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
+        if scheduler_config.paged_ssd_cache_dir and scheduler_config.hot_cache_only and getattr(
+            self._vlm_model, "_omlx_qwen4_ane_layout", None
+        ):
+            # One FP32 recurrent snapshot per four prompt tiles keeps the
+            # terminal and three intermediate boundaries within 1 GiB at 32K.
+            scheduler_config.paged_cache_block_size = max(
+                scheduler_config.paged_cache_block_size,
+                4 * requested_ane_sequence_length,
+            )
+            if scheduler_config.hot_cache_max_size == 3 * 1024**3 and is_m4_max():
+                scheduler_config.short_root_tokens = self._vlm_model._omlx_qwen4_ane_layout[
+                    "minimum"
+                ]
+                logger.info(
+                    "Qwen4 resident prefix index, long prefixes from %d tokens",
+                    scheduler_config.short_root_tokens,
+                )
 
         engine_config = EngineConfig(
             model_name=self._model_name,
@@ -3065,6 +3187,7 @@ class VLMBatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_vlm_model",
+                "_vision_loader",
                 "_processor",
                 "_adapter",
                 "_tokenizer",
@@ -4250,6 +4373,9 @@ class VLMBatchedEngine(BaseEngine):
                 "image or video input.",
                 field="messages",
             )
+
+        if (num_images or num_videos) and getattr(self, "_vision_loader", None) is not None:
+            self._ensure_vision_state()
 
         cumulative_hashes = image_hash_prefixes(images)
         if model_type == QWEN4_EXP_MODEL_TYPE:

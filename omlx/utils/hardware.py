@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import cache
 from typing import Optional
 
 try:
@@ -164,6 +165,12 @@ def get_mlx_device_name() -> Optional[str]:
         except Exception:
             pass
     return None
+
+
+@cache
+def is_m4_max() -> bool:
+    """Identify the Metal device whose MTP projection shapes were calibrated."""
+    return get_mlx_device_name() == "Apple M4 Max"
 
 
 def detect_hardware() -> HardwareInfo:

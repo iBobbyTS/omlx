@@ -30,9 +30,11 @@ assertion policy).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
+import mmap
 import os
 import re
 import struct
@@ -53,8 +55,11 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..custom_kernels.moe_staging import _native
 from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
+from ..utils.hardware import is_m4_max
+from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
 
@@ -290,7 +295,6 @@ def _shutdown_io_pool() -> None:
         pool.shutdown(wait=True)
 
 
-# Eviction score decay (the best setting of a replayed-trace grid).
 _SCORE_DECAY = 0.7
 _SCORE_DECAY_EVERY = 4
 
@@ -350,6 +354,31 @@ def _drain(pending: dict) -> None:
         wait(futures)
 
 
+# Fused gate/up slot layout adapted from iggerask, jundot/omlx#6112 (Apache-2.0).
+class _ResidentSlots(dict):
+
+    def __init__(self, arrays: dict, gate_rows: int | None = None):
+        super().__init__(arrays)
+        self.gate_rows = gate_rows
+
+    def __getitem__(self, name: str) -> list:
+        if (
+            self.gate_rows is not None
+            and name in ("gate_proj", "up_proj")
+            and not dict.__contains__(self, name)
+        ):
+            rows = (
+                slice(0, self.gate_rows)
+                if name == "gate_proj"
+                else slice(self.gate_rows, None)
+            )
+            return [
+                None if a is None else a[:, rows]
+                for a in dict.__getitem__(self, "gate_up")
+            ]
+        return dict.__getitem__(self, name)
+
+
 class ExpertCache:
     """Contiguous resident slots over one layer's experts.
 
@@ -365,7 +394,8 @@ class ExpertCache:
     moe_offload_cache = True  # walked by materialize_offload_state / stats
 
     def __init__(
-        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1,
+        *, paired=False,
     ):
         self.n_experts = glu.gate_proj["weight"].shape[0]
         self.full_capacity = min(capacity, self.n_experts)
@@ -393,27 +423,73 @@ class ExpertCache:
             )
             for name in self.projs
         }
+        # One gate+up slot array (gate rows first), the fused kernels' layout.
+        self.gate_rows = None
+        g, u = self._slot_specs["gate_proj"], self._slot_specs["up_proj"]
+        if paired and self.qparams["gate_proj"] == self.qparams["up_proj"] and all(
+            (a is None and b is None)
+            or (a is not None and b is not None and a == b)
+            for a, b in zip(g, u)
+        ):
+            self.gate_rows = g[0][0][0]
+            self._slot_specs = {
+                "gate_up": [
+                    None if spec is None else ((2 * spec[0][0],) + spec[0][1:], spec[1])
+                    for spec in g
+                ],
+                "down_proj": self._slot_specs["down_proj"],
+            }
+            self.qparams["gate_up"] = self.qparams["gate_proj"]
         self.score = np.zeros(self.n_experts, dtype=np.float32)
+        self.verify_workspace = None
         self._calls = 0
+        self.decay_every = 32 if paired else _SCORE_DECAY_EVERY
+        # Set: installs write the existing buffers, so already-built graphs read them.
+        self._inplace = False
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+        self.mapped_fields = []
+        self.stacked = None
+        if self.gate_rows and not disk._per_expert:
+            self.stacked = [
+                (plan.fd, plan.offset, plan.nbytes) for _, _, plan in self._plans(0)
+            ]
+
+    def map_stacked_fields(self, regions=None):
+        """Share one read-only mapping per open shard during model setup."""
+        if regions is None:
+            regions = {}
+        fields = []
+        for fd, start, stride in self.stacked:
+            if fd not in regions:
+                regions[fd] = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            region = regions[fd]
+            size = stride * self.n_experts
+            if start < 0 or stride <= 0 or start + size > len(region):
+                raise ValueError("Invalid mapped expert extent")
+            fields.append(np.frombuffer(region, dtype=np.uint8, offset=start, count=size))
+        self.mapped_fields = fields
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
         self.capacity = capacity
-        self.resident: dict[str, list] = {
-            name: [
-                None if spec is None else mx.zeros((capacity,) + spec[0], dtype=spec[1])
-                for spec in specs
-            ]
-            for name, specs in self._slot_specs.items()
-        }
+        self.resident: dict[str, list] = _ResidentSlots(
+            {
+                name: [
+                    None if spec is None else mx.zeros((capacity,) + spec[0], dtype=spec[1])
+                    for spec in specs
+                ]
+                for name, specs in self._slot_specs.items()
+            },
+            self.gate_rows,
+        )
         self.slot_of: dict[int, int] = {}  # Expert id -> slot
         self.slot_expert = np.full(capacity, -1, dtype=np.int64)
         self.free = list(range(capacity))
         self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
+        self._views = None
         self.warm = False
 
     def _resize(self, capacity: int) -> None:
@@ -439,10 +515,13 @@ class ExpertCache:
                 out[:n] = a[:n] if in_place else mx.take(a, index, axis=0)
             return out
 
-        resident = {
-            name: [None if a is None else rows(a) for a in triple]
-            for name, triple in self.resident.items()
-        }
+        resident = _ResidentSlots(
+            {
+                name: [None if a is None else rows(a) for a in triple]
+                for name, triple in self.resident.items()
+            },
+            self.gate_rows,
+        )
         slot_map = np.full(self.n_experts, -1, dtype=np.int32)
         slot_map[experts] = np.arange(n, dtype=np.int32)
         expert_map = mx.array(slot_map)
@@ -452,6 +531,7 @@ class ExpertCache:
         )
         self.resident = resident
         self.map = expert_map
+        self._views = None
         self.capacity = capacity
         self.slot_of = {int(e): s for s, e in enumerate(experts.tolist())}
         self.slot_expert = np.full(capacity, -1, dtype=np.int64)
@@ -484,7 +564,8 @@ class ExpertCache:
         """Read plans for expert ``e``'s tensors, in slot-write order."""
         out = []
         for name in self.projs:
-            rb = self.resident[name][2]
+            specs = self._slot_specs.get(name) or self._slot_specs["gate_up"]
+            rb = specs[2]
             out.append((name, 0, self.disk.plan(name, "weight", e)))
             out.append((name, 1, self.disk.plan(name, "scales", e)))
             if rb is not None and self.disk.has(name, "biases"):
@@ -512,14 +593,85 @@ class ExpertCache:
         old_e = int(self.slot_expert[slot])
         del self.slot_of[old_e]
         self.slot_expert[slot] = -1
-        self.map[old_e] = -1
+        self._set_map(old_e, -1)
         return slot
+
+    def _buffer_views(self) -> dict:
+        if self._views is None:
+            views = {
+                (name, field): np.frombuffer(memoryview(a), dtype=np.uint8)
+                for name, triple in self.resident.items()
+                for field, a in enumerate(triple)
+                if a is not None
+            }
+            views["map"] = np.frombuffer(memoryview(self.map), dtype=np.int32)
+            self._views = views
+        return self._views
+
+    def submit_full_read(self, pool):
+        """Allocate on the loader stream and send only host byte views to the pool."""
+        mx.eval(list(self.resident.values()))
+        views = self._buffer_views()
+        outputs = [views[k, i] for k in ("gate_up", "down_proj") for i in range(3)]
+        return pool.submit(
+            _native.read_stacked,
+            self.stacked,
+            outputs,
+            [(e, e) for e in range(self.n_experts)],
+            self.capacity,
+            self.n_experts,
+        )
+
+    def _set_map(self, e: int, slot: int) -> None:
+        if self._inplace:
+            self._buffer_views()["map"][e] = slot
+        else:
+            self.map[e] = slot
+            self._views = None
 
     def _write(self, slot: int, payload: list) -> None:
         """Copy one expert's fetched bytes into ``slot``."""
         convert = self._staging.to_mx if self._staging else CheckpointExpertStore.to_mx
+        self._views = None
         for name, field, plan, raw in payload:
-            self.resident[name][field][slot] = convert(plan, raw)
+            if self.gate_rows is not None and name in ("gate_proj", "up_proj"):
+                lo = 0 if name == "gate_proj" else self.gate_rows
+                self.resident["gate_up"][field][slot, lo : lo + self.gate_rows] = convert(
+                    plan, raw
+                )
+            else:
+                self.resident[name][field][slot] = convert(plan, raw)
+
+    def _unclaim(self, e: int, slot: int) -> None:
+        del self.slot_of[e]
+        self.slot_expert[slot] = -1
+        self.free.append(slot)
+
+    def _ensure_direct(self, misses, protected) -> bool:
+        if self.verify_workspace is not None:
+            self.verify_workspace.finish()
+        views = self._buffer_views()
+        targets = [views[(key, i)] for key in ("gate_up", "down_proj") for i in range(3)]
+        slots = {}
+        try:
+            for e in misses:
+                slot = slots[e] = self._reserve(protected)
+                self.slot_of[e] = slot
+                self.slot_expert[slot] = e
+            _native.read_stacked(
+                self.stacked, targets, list(slots.items()), self.capacity, self.n_experts,
+                self.mapped_fields,
+            )
+        except BaseException:
+            for e, slot in slots.items():
+                self._unclaim(e, slot)
+            raise
+        for e, slot in slots.items():
+            views["map"][e] = slot
+        self.misses += len(slots)
+        self.fetched_bytes += self.expert_bytes * len(slots)
+        self.warm = len(self.slot_of) == self.n_experts
+        return False
 
     def _install(
         self, e: int, payload: list | None = None, protected=frozenset()
@@ -536,7 +688,7 @@ class ExpertCache:
             raise
         self.slot_of[e] = slot
         self.slot_expert[slot] = e
-        self.map[e] = slot
+        self._set_map(e, slot)
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
         return slot
@@ -570,6 +722,12 @@ class ExpertCache:
                 out[e] = self._submit(pool, e)
         return out
 
+    def record_routes(self, ids):
+        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
+        self._calls += 1
+        if self._calls % self.decay_every == 0:
+            self.score *= _SCORE_DECAY
+
     def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
         """:meth:`ensure` for routes already read back from the device.
 
@@ -582,22 +740,26 @@ class ExpertCache:
         :meth:`OffloadSwitchGLU._forward_overlap`). Returns whether that
         happened. ``pending`` holds reads from :meth:`_read_ahead`.
         """
+        workspace = self.verify_workspace
+        if workspace is not None and self.resident is workspace.template:
+            # A caller of ensure() outside the grouped forward path must
+            # never install weights in the shared shape template.
+            self._allocate(self.capacity)
         self._bind_staging()
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
-        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
-        self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        self.record_routes(ids)
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
             _drain(pending)
             return False
         protected = frozenset(needed)
+        if self._inplace and not pending:
+            return self._ensure_direct(misses, protected)
         pool = _io_pool()
         window = _io_batch()
         sent = 0
@@ -652,13 +814,29 @@ class ExpertCache:
         # per-chunk eval in __call__, which is a different mechanism.
         return slow
 
+    def glu(
+        self, x: mx.array, slots: mx.array, activation, sorted_indices: bool = False,
+        *, buffers=None,
+    ) -> mx.array:
+        """``down(activation(up, gate))`` over the slots ``slots``."""
+        if self.gate_rows is not None:
+            pair = self.qmm("gate_up", x, slots, sorted_indices, buffers=buffers)
+            gate, up = mx.split(pair, 2, axis=-1)
+        else:
+            up = self.qmm("up_proj", x, slots, sorted_indices)
+            gate = self.qmm("gate_proj", x, slots, sorted_indices)
+        return self.qmm(
+            "down_proj", activation(up, gate), slots, sorted_indices, buffers=buffers
+        )
+
     def qmm(
-        self, name: str, x: mx.array, slots: mx.array, sorted_indices: bool = False
+        self, name: str, x: mx.array, slots: mx.array, sorted_indices: bool = False,
+        *, buffers=None,
     ) -> mx.array:
         # sorted_indices selects a different kernel; the wrapper mirrors the
         # stock SwitchGLU's sort decision so the kernel choice — and with it
         # the numerics — matches the path the resident model would take.
-        rw, rs, rb = self.resident[name]
+        rw, rs, rb = (self.resident if buffers is None else buffers)[name]
         group_size, bits, mode = self.qparams[name]
         return mx.gather_qmm(
             x,
@@ -714,24 +892,104 @@ def _expert_route_chunks(
     return packed if padded_rows(packed) < padded_rows(whole) else whole
 
 
+class VerifyWorkspace:
+    """Stage one layer's wide verification across the model's serial forward pass."""
+
+    def __init__(self, caches, width):
+        first = caches[0]
+        self.capacity = width
+        self.map = mx.zeros((first.n_experts,), dtype=mx.uint32)
+        self.lookup = np.frombuffer(memoryview(self.map), dtype=np.uint32)
+        self.buffers = {
+            name: tuple(mx.zeros((width, *a.shape[1:]), dtype=a.dtype) for a in arrays)
+            for name, arrays in first.resident.items()
+        }
+        self.targets = [
+            np.frombuffer(memoryview(a), dtype=np.uint8)
+            for key in ("gate_up", "down_proj")
+            for a in self.buffers[key]
+        ]
+        self.previous = None
+        self.template = None
+        for cache in caches:
+            if (
+                cache._slot_specs != first._slot_specs
+                or cache.qparams != first.qparams
+                or cache.n_experts != first.n_experts
+                or cache.stacked is None
+            ):
+                raise ValueError("Mismatched expert layouts in the verification pool")
+        for cache in caches:
+            cache.verify_workspace = self
+
+    def share_all(self, caches):
+        """Use the shared table for every verified row of a minimum-size cache."""
+        first = caches[0]
+        if any(
+            c.verify_workspace is not self or c.slot_of or c._views is not None
+            or c.capacity != c.full_capacity or c.capacity != c.floor
+            or c.capacity != first.capacity or not c.mapped_fields
+            for c in caches
+        ):
+            raise ValueError("Shared-only verification requires empty fixed-size caches")
+        self.template = first.resident
+        for cache in caches:
+            cache.resident = self.template
+
+    def finish(self):
+        """Wait for both the resident hits and shared misses before reusing either."""
+        if self.previous is not None:
+            mx.eval(self.previous)
+            self.previous = None
+
+    def read_sorted(self, cache, experts):
+        """Copy one ordered set. The caller has evaluated every previous group."""
+        _native.read_stacked(
+            cache.stacked, self.targets, list(zip(experts, range(len(experts)))),
+            self.capacity, cache.n_experts, cache.mapped_fields,
+        )
+        cache.misses += len(experts)
+        cache.fetched_bytes += len(experts) * cache.expert_bytes
+
+    def read(self, cache, ids):
+        """Keep hits in place and fill shared memory only for missing experts."""
+        self.finish()
+        cache.record_routes(ids)
+        needed = dict.fromkeys(ids)
+        transfers = []
+        direct = self.template is not None
+        for expert in needed:
+            slot = None if direct else cache.slot_of.get(expert)
+            if slot is None:
+                slot = len(transfers) if direct else cache.capacity + len(transfers)
+                transfers.append((expert, len(transfers)))
+            self.lookup[expert] = slot
+        if transfers:
+            _native.read_stacked(
+                cache.stacked, self.targets, transfers, self.capacity, cache.n_experts,
+                cache.mapped_fields,
+            )
+        cache.misses += len(transfers)
+        cache.hits += len(needed) - len(transfers)
+        cache.fetched_bytes += cache.expert_bytes * len(transfers)
+
+
 class OffloadSwitchGLU(nn.Module):
     """SwitchGLU whose experts live in an :class:`ExpertCache`."""
 
     def __init__(
-        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1,
+        *, paired=False,
     ):
         super().__init__()
-        self.cache = ExpertCache(glu, capacity, disk, floor)
+        self.cache = ExpertCache(glu, capacity, disk, floor, paired=paired)
         self.activation = glu.activation
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
-        c = self.cache
-        up = c.qmm("up_proj", x, slots)
-        gate = c.qmm("gate_proj", x, slots)
-        return c.qmm("down_proj", self.activation(up, gate), slots)
+        return self.cache.glu(x, slots, self.activation)
 
     def _glu_routes(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
         """The experts' output for the flat route positions ``pos`` only.
@@ -796,6 +1054,13 @@ class OffloadSwitchGLU(nn.Module):
             mx.async_eval(out)
         return out
 
+    def _sort_routes(self, count):
+        # MLX 0.32.5 switches to sorted GatherQMM at four routes per
+        # expert. Use the unsplit table size for this choice across chunks.
+        if self.cache.stacked is not None and is_m4_max():
+            return count >= max(_SORT_MIN_ROUTES, _pad_floor(self.cache.n_experts))
+        return count >= _SORT_MIN_ROUTES
+
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
         if (
@@ -811,19 +1076,83 @@ class OffloadSwitchGLU(nn.Module):
         # Mirror the stock SwitchGLU's sort rule exactly (threshold and all):
         # decode calls are far below it, and forcing the sort there measured
         # slower than it saved.
-        do_sort = indices.size >= _SORT_MIN_ROUTES
+        do_sort = self._sort_routes(indices.size)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+        out = c.glu(x, slots, self.activation, do_sort)
         if do_sort:
             out = _scatter_unsort(out, inv, indices.shape)
         return out.squeeze(-2)
 
+    def weighted_prefill(self, x, indices, scores, combine):
+        """Consume the slot order before restoring a full token-by-expert array."""
+        work = self.cache.verify_workspace
+        if work is not None and (work.template is not None or x.shape[-2] >= 1024):
+            return self._grouped(x, indices, scores, combine)
+        return self._forward_expert_major(
+            x.reshape(-1, x.shape[-1]),
+            indices.reshape(-1).tolist(),
+            indices.shape[-1],
+            self._sort_routes(indices.size),
+            scores=scores,
+            combine=combine,
+        )
+
+    def _grouped(self, x, indices, scores=None, combine=None):
+        """Read only selected experts. Consume a group before reusing its slots."""
+        cache = self.cache
+        work = cache.verify_workspace
+        rows, lookup, slots, inverse = sort_routes(mx.expand_dims(x, (-2, -3)), indices)
+        if scores is None:
+            mx.async_eval(rows, lookup, slots, inverse)
+        else:
+            mx.async_eval(rows, lookup, slots, inverse, scores)
+        work.finish()
+        ids = np.asarray(memoryview(slots)).reshape(-1)
+        target = mx.zeros((len(ids), 1, x.shape[-1]), x.dtype)
+        # The full unpartitioned table controls the arithmetic. Sorting the
+        # transfer order does not imply that GatherQMM may change kernels.
+        sorted_qmm = self._sort_routes(indices.size)
+        floor = _pad_floor(work.capacity) if sorted_qmm else 1
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(ids)) + 1))
+        for start, stop in _expert_route_chunks(starts, len(ids), work.capacity):
+            segment = ids[start:stop]
+            changes = np.flatnonzero(np.diff(segment)) + 1
+            experts = segment[np.concatenate(([0], changes))].tolist()
+            positions = np.zeros(stop - start, dtype=np.int32)
+            positions[changes] = 1
+            np.cumsum(positions, out=positions)
+            work.read_sorted(cache, experts)
+            count = stop - start
+            # Bucket only the tail. The largest operation uses 4096 routes.
+            for offset in range(0, count, 4096):
+                end = min(offset + 4096, count)
+                used = end - offset
+                pad = max(floor, 1 << (used - 1).bit_length()) - used
+                assignments = positions[offset:end]
+                row_ids = lookup[start + offset : start + end]
+                if pad:
+                    assignments = np.pad(assignments, (0, pad), mode="edge")
+                    row_ids = mx.pad(row_ids, (0, pad))
+                col = mx.array(assignments, dtype=mx.int32)
+                down = cache.glu(
+                    rows[row_ids], col, self.activation, sorted_qmm, buffers=work.buffers
+                )
+                target[start + offset : start + end] = down[:used]
+                mx.eval(target)
+        if combine is None:
+            result = mx.take(target[:, 0, :], inverse, axis=0)
+            return result.reshape(indices.shape + (x.shape[-1],))
+        return combine(
+            mx.contiguous(target),
+            mx.contiguous(inverse.astype(mx.uint32)),
+            mx.contiguous(scores.astype(mx.float32)),
+        )
+
     def _forward_expert_major(
-        self, flat_x: mx.array, ids: list[int], k: int, do_sort: bool
+        self, flat_x: mx.array, ids: list[int], k: int, do_sort: bool,
+        *, scores=None, combine=None,
     ) -> mx.array:
         """Over-capacity prefill: chunk the routes on expert boundaries.
 
@@ -856,74 +1185,101 @@ class OffloadSwitchGLU(nn.Module):
         run_starts = np.concatenate(([0], run_starts))
         chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
         outs = []
+        target = mx.zeros((len(ids), d_model), flat_x.dtype) if combine is not None else None
         ahead: dict = {}
         try:
             for n, (start, end) in enumerate(chunks):
                 chunk_ids = sorted_ids[start:end]
-                c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                c._inplace = c.stacked is not None
+                try:
+                    c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                finally:
+                    c._inplace = False
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
+                if do_sort and c.stacked is not None and is_m4_max():
+                    padded_routes = max(padded_routes, _pad_floor(c.capacity))
                 if n_routes >= _pad_floor(c.capacity):
                     # Power-of-two sizes repeat across layers, so the Metal pool
                     # reuses those buffers instead of keeping one per size.
                     padded_routes = 1 << (n_routes - 1).bit_length()
+                # Slot assignments are already on the CPU. Fold their order
+                # into the final inverse permutation before moving any rows.
+                direct = c.stacked is not None
+                positions = c._buffer_views()["map"][chunk_ids] if direct else chunk_ids
+                if direct and do_sort:
+                    perm = np.argsort(positions, kind="stable")
+                    order[start:end] = order[start:end][perm]
+                    positions = positions[perm]
                 token_ids = order[start:end] // k
                 if padded_routes != n_routes:
-                    chunk_ids = np.pad(
-                        chunk_ids, (0, padded_routes - n_routes), mode="edge"
+                    positions = np.pad(
+                        positions, (0, padded_routes - n_routes), mode="edge"
                     )
                     token_ids = np.pad(
                         token_ids, (0, padded_routes - n_routes), mode="edge"
                     )
-                slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
+                slots = mx.array(positions, dtype=mx.int32)
+                if not direct:
+                    slots = mx.take(c.map, slots)
                 slots = slots.reshape(-1, 1)
                 t_idx = mx.array(token_ids, dtype=mx.int32)
                 xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
                 inv = None
-                if do_sort:
+                if do_sort and not direct:
                     xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-                if do_sort:
+                o = c.glu(xe, slots, self.activation, do_sort)
+                if inv is not None:
                     o = _scatter_unsort(o, inv, (padded_routes, 1))
                 o = o.squeeze(-2)[:n_routes, 0, :]
-                if n + 1 < len(chunks):
+                if c.stacked is None and n + 1 < len(chunks):
                     s1, e1 = chunks[n + 1]
                     ahead = c._read_ahead(
                         np.unique(sorted_ids[s1:e1]).tolist(), _io_batch()
                     )
-                mx.eval(o)
-                outs.append(o)
+                if target is not None:
+                    target[start:end] = o
+                    mx.eval(target)
+                else:
+                    mx.eval(o)
+                    outs.append(o)
         finally:
             _drain(ahead)
+        if combine is not None:
+            inverse = np.empty(len(order), dtype=np.uint32)
+            inverse[order] = np.arange(len(order), dtype=np.uint32)
+            return combine(
+                mx.contiguous(target[:, None, :]),
+                mx.array(inverse, dtype=mx.uint32),
+                mx.contiguous(scores.astype(mx.float32)),
+            )
         out = mx.concatenate(outs, axis=0)
         inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
         return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        work = self.cache.verify_workspace
+        if work is not None and work.template is not None and indices.size:
+            return self._grouped(x, indices)
         # A single _forward must have every expert it routes to resident AT
-        # ONCE: a long prefill can route to more distinct experts than the
-        # cache holds, in which case earlier installs would be evicted before
-        # the gather runs and their slots would read garbage. Decode (working
-        # set = batch x top_k) takes the no-sync fast path; larger calls pay
-        # one readback to decide, and go expert-major only when the distinct
-        # working set genuinely exceeds capacity.
+        # ONCE: chunks keep the current routes pinned until the gather completes.
         c = self.cache
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
         if k > c.capacity:
             raise ValueError("Expert cache capacity is smaller than routing top-k")
-        if n_tok * k <= c.capacity or n_tok == 1:
+        # Use the same direct shard reads on short prompt tails. A single
+        # row can still be a decode on a model without a fused plan.
+        if n_tok == 1 or (c.stacked is None and n_tok * k <= c.capacity):
             return self._forward(x, indices)
         ids = flat_i.reshape(-1).tolist()
-        if len(set(ids)) <= c.capacity:
+        if c.stacked is None and len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
         # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
         # every chunk runs the kernel the resident model would have used.
-        out = self._forward_expert_major(flat_x, ids, k, indices.size >= 64)
+        out = self._forward_expert_major(flat_x, ids, k, self._sort_routes(indices.size))
         return out.reshape(indices.shape + (x.shape[-1],))
 
 
@@ -957,6 +1313,59 @@ def _resolve_model_dir(model_path: str | Path) -> Path | None:
             str(model_path),
         )
         return None
+
+
+def qwen4_mapped_geometry(text) -> bool:
+    """Match the dimensions used by the mapped Qwen4 projection and expert kernels."""
+    return (
+        text.get("hidden_size") == 2048
+        and text.get("num_hidden_layers") == 40
+        and text.get("num_experts") == 256
+        and text.get("linear_num_value_heads") == 32
+        and text.get("linear_num_key_heads") == 16
+        and text.get("ple_layer_ids") == [2]
+        and text.get("vocab_size") == 248320
+        and text.get("shared_expert_intermediate_size") == 512
+        and text.get("linear_key_head_dim") == 128
+        and text.get("linear_value_head_dim") == 128
+        and text.get("num_attention_heads") == 16
+        and text.get("head_dim") == 256
+    )
+
+
+def share_qwen4_mtp_experts(model_path, settings) -> bool:
+    """Select the uniform shared table used by the M4 Max low-memory profile."""
+    if not (
+        getattr(settings, "mtp_enabled", False)
+        and getattr(settings, "qwen4_ple_ssd_offload", False)
+        and settings.moe_expert_offload_resident_fraction == 8 / 256
+        and not getattr(settings, "activation_fp16_enabled", False)
+        and not getattr(settings, "lora_adapter", None)
+        and is_m4_max()
+        and hasattr(_native, "read_stacked")
+    ):
+        return False
+    model_dir = _resolve_model_dir(model_path)
+    if model_dir is None or not (model_dir / "config.json").is_file():
+        return False
+    config = json.loads((model_dir / "config.json").read_text())
+    text = config.get("text_config", {})
+    quant = config.get("quantization", {})
+    return (
+        config.get("model_type") == "qwen4_moe"
+        and qwen4_mapped_geometry(text)
+        and quant.get("language_model.lm_head", {}).get("bits") == 6
+        and quant.get("language_model.model.layers.0.linear_attn.in_proj_z", {}).get("bits") == 8
+        and text.get("moe_intermediate_size") == 512
+        and text.get("num_experts_per_tok") == 8
+        and text.get("mtp_num_hidden_layers") == 1
+        and text.get("mtp_num_experts") in (None, 256)
+        and text.get("mtp_num_experts_per_tok") in (None, 8)
+        and quant.get("mode") == "affine"
+        and quant.get("bits") == 4
+        and quant.get("group_size") == 64
+        and not any(".switch_mlp." in name for name in quant)
+    )
 
 
 def _is_mtp_path(path: str) -> bool:
@@ -1095,12 +1504,54 @@ def _resolve_store_view(
     return view, None
 
 
+def resident_expert_tables(model, path, expected):
+    """Plan fully resident paired tables without evaluating lazy checkpoint weights."""
+    targets = list(_iter_switch_glus(model))
+    if len(targets) != expected or not hasattr(_native, "read_stacked"):
+        return []
+    store = CheckpointExpertStore(path)
+    tables = []
+    fields = {
+        "weight": ("U32", mx.uint32),
+        "scales": ("BF16", mx.bfloat16),
+        "biases": ("BF16", mx.bfloat16),
+    }
+    for _, _, glu, prefix in targets:
+        view, _ = _resolve_store_view(glu, store, prefix)
+        if view is None or view._per_expert:
+            return []
+        count = glu.gate_proj.weight.shape[0]
+        if not 0 < count <= 256:
+            return []
+        for proj in _PROJS:
+            layer = glu[proj]
+            if layer.mode != "affine" or layer.get("biases") is None:
+                return []
+            for field, (tag, dtype) in fields.items():
+                shape, stored = store.spec(view._name(proj, field, 0))
+                if (
+                    len(shape) != 3
+                    or shape[0] != count
+                    or layer[field].dtype != dtype
+                    or stored != tag
+                ):
+                    return []
+        table = ExpertCache(glu, count, view, paired=True)
+        if table.stacked is None:
+            return []
+        tables.append((glu, table))
+    for fd in {fd for _, table in tables for fd, _, _ in table.stacked}:
+        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+    return tables
+
+
 def apply_moe_expert_offload(
     model,
     model_path: str | Path,
     resident_fraction: float = 0.25,
     *,
     mtp_resident: bool = False,
+    shared_draft: bool = False,
 ) -> int:
     """Replace covered SwitchGLU instances with offloaded ones.
 
@@ -1112,8 +1563,11 @@ def apply_moe_expert_offload(
     (glm5_next Lightning MTP + offload; see
     ``omlx.patches.deepseek_v4.moe_offload``; qwen4_exp's native head under
     ``mtp.*`` is skipped by the generic traversal below). Other families
-    reject the combination at validation.
+    reject the combination at validation. A shared draft instead streams its
+    routed experts from the same stacked layout as the backbone.
     """
+    if mtp_resident and shared_draft:
+        raise ValueError("The draft table cannot be both resident and shared")
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
         return 0
@@ -1152,7 +1606,7 @@ def apply_moe_expert_offload(
     staging_sizes = {}
     staging_requested = (
         is_qwen4_exp_model_type(kind)
-        and not mtp_resident
+        and not (mtp_resident or shared_draft)
         and resident_fraction < 1
         and STAGING_AVAILABLE
     )
@@ -1183,7 +1637,17 @@ def apply_moe_expert_offload(
         )
         total_bytes += layer_bytes
         resident_bytes += layer_bytes * capacity // n_experts
-        new = OffloadSwitchGLU(glu, capacity, view, minimum)
+        paired = (
+            kind == "qwen4_moe" and (mtp_resident or shared_draft) and not view._per_expert
+            and n_experts <= 256 and hasattr(_native, "read_stacked")
+            and all(
+                getattr(glu, p).mode == "affine" and getattr(glu, p).get("biases") is not None
+                for p in _PROJS
+            )
+        )
+        new = OffloadSwitchGLU(glu, capacity, view, minimum, paired=paired)
+        if shared_draft and _is_mtp_path(path):
+            logger.info("Mapped native MTP expert layer %s, paired=%s", path, paired)
         # Keep children the model reads beside the projections (mlx-lm's Muse
         # Spark holds its post-expert norm on the experts module).
         for name, child in glu.children().items():
@@ -1465,6 +1929,9 @@ __all__ = [
     "CheckpointExpertStore",
     "OffloadSwitchGLU",
     "apply_moe_expert_offload",
+    "resident_expert_tables",
+    "share_qwen4_mtp_experts",
+    "qwen4_mapped_geometry",
     "materialize_offload_state",
     "moe_offload_caches",
     "moe_offload_stats",

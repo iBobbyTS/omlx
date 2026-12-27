@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -10,6 +11,8 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches import moe_expert_offload, qwen35_moe_weighted_sum, qwen4_ane_prefill
+from omlx.patches.moe_expert_offload import OffloadSwitchGLU, apply_moe_expert_offload
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -58,6 +61,7 @@ def _block(
     experts=EXPERTS,
     quantized_shared=True,
     dtype=mx.bfloat16,
+    fuse=True,
 ):
     """A block laid out like Qwen3.8-Flash-Next oQ: quantized routed experts,
     8-bit shared expert (gs128 where the shape allows), 8-bit gs64
@@ -90,6 +94,9 @@ def _block(
             )
         block.shared_expert_gate = nn.QuantizedLinear.from_linear(block.shared_expert_gate, 64, 8)
     block.eval()
+    if not fuse:
+        mx.eval(block.parameters())
+        return block
     model = _FakeQwen4Model()
     model.named_modules = lambda: [("mlp.switch_mlp", sm)]
     assert apply_qwen35_moe_gate_up_fusion(model) == 1
@@ -495,3 +502,591 @@ def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
     patched = Qwen3_5BatchInvariantForward._feed_forward
     qwen35_moe_router._ensure_vlm_verify_patch()
     assert Qwen3_5BatchInvariantForward._feed_forward is patched
+
+
+
+def _offloaded_block(tmp_path, fraction, **kw):
+    block = _block(fuse=False, **kw)
+    tensors = {
+        f"mlp.switch_mlp.{proj}.{field}": getattr(block.switch_mlp, proj)[field]
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        for field in ("weight", "scales", "biases")
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    holder = nn.Module()
+    holder.mlp = block
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    assert apply_moe_expert_offload(holder, tmp_path, resident_fraction=fraction, mtp_resident=True) == 1
+    assert isinstance(block.switch_mlp, OffloadSwitchGLU)
+    assert block.switch_mlp.cache.gate_rows == kw.get("inter")
+    return block
+
+
+def _offloaded_chain(tmp_path, fraction, layers, **kw):
+    holder = nn.Module()
+    holder.layers = [nn.Module() for _ in range(layers)]
+    tensors = {}
+    for i, layer in enumerate(holder.layers):
+        layer.mlp = _block(fuse=False, seed=i, **kw)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for field in ("weight", "scales", "biases"):
+                tensors[f"layers.{i}.mlp.switch_mlp.{proj}.{field}"] = getattr(
+                    layer.mlp.switch_mlp, proj
+                )[field]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    assert apply_moe_expert_offload(holder, tmp_path, resident_fraction=fraction, mtp_resident=True) == layers
+    return [layer.mlp for layer in holder.layers]
+
+
+def _rowwise(blocks, x):
+    rows = []
+    for r in range(x.shape[1]):
+        ref = x[:, r : r + 1]
+        for block in blocks:
+            ref = ref + block(ref)
+        rows.append(ref)
+    return mx.concatenate(rows, axis=1)
+
+
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+@pytest.mark.parametrize("bits,group_size", [(4, 64), (5, 64)])
+def test_offloaded_decode_matches_resident_fused_decode(
+    tmp_path, fraction, bits, group_size, monkeypatch
+):
+    fused = []
+    offload = routed.offload_routed
+    monkeypatch.setattr(
+        routed,
+        "offload_routed",
+        lambda *a: (lambda y: fused.append(y is not None) or y)(offload(*a)),
+    )
+    kw = dict(hidden=1024, inter=320, experts=128, bits=bits, group_size=group_size)
+    resident = _block(**kw)
+    off = _offloaded_block(tmp_path, fraction, **kw)
+    cache = off.switch_mlp.cache
+    mx.random.seed(7)
+    for rows in (1, 1, 2, 1, 3, 1, 4) * 8:
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        out = off(x)
+        assert not routed.offload_check_pending()
+        ref = mx.concatenate([resident(x[:, r : r + 1]) for r in range(rows)], axis=1)
+        mx.eval(ref, out)
+        assert _same_bits(ref, out)
+    assert all(fused)
+    if fraction < 1.0:
+        assert cache.misses > cache.capacity
+    else:
+        assert cache.warm
+
+
+@pytest.mark.parametrize("workers", [1, 12])
+@pytest.mark.parametrize("order", ["model", "reversed"])
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+def test_offloaded_chain_checks_routes_one_layer_late(
+    tmp_path, fraction, order, workers, monkeypatch
+):
+    monkeypatch.setattr(moe_expert_offload, "_IO_WORKERS", workers)
+    moe_expert_offload._shutdown_io_pool()
+    kw = dict(hidden=1024, inter=320, experts=128)
+    resident = [_block(seed=i, **kw) for i in range(3)]
+    chain = _offloaded_chain(tmp_path, fraction, 3, **kw)
+    if order == "reversed":
+        resident, chain = resident[::-1], chain[::-1]
+    mx.random.seed(11)
+    deferred = 0
+    for rows in (1, 1, 2, 1, 3, 1, 4, 2) * 5:
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        out = x
+        with routed.offload_check_scope():
+            for block in chain:
+                out = out + block(out)
+                deferred += routed.offload_check_pending()
+        assert not routed.offload_check_pending()
+        ref = _rowwise(resident, x)
+        mx.eval(ref, out)
+        assert _same_bits(ref, out)
+    assert deferred
+    if fraction < 1.0:
+        assert chain[0].switch_mlp.cache.misses > chain[0].switch_mlp.cache.capacity
+    moe_expert_offload._shutdown_io_pool()
+
+
+def test_offloaded_decode_skips_the_readback_once_warm(tmp_path, monkeypatch):
+    off = _offloaded_block(tmp_path, 1.0, hidden=1024, inter=320)
+    cache = off.switch_mlp.cache
+    mx.random.seed(3)
+    while not cache.warm:
+        mx.eval(off(mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)))
+    hits = cache.hits
+    monkeypatch.setattr(mx.array, "tolist", lambda self: pytest.fail("read the routes back"))
+    mx.eval(off(mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)))
+    assert cache.hits == hits
+
+
+def test_offloaded_window_past_capacity_leaves_the_block_body(tmp_path):
+    kw = dict(hidden=1024, inter=320, experts=128)
+    resident = _block(**kw)
+    off = _offloaded_block(tmp_path, 0.25, **kw)
+    mx.random.seed(13)
+    x = mx.random.normal((1, 8, 1024)).astype(mx.bfloat16)
+    assert routed.offload_routed(off, x) is None
+    out, ref = off(x), resident(x)
+    mx.eval(out, ref)
+    assert _same_bits(ref, out)
+    assert routed.offload_routed(off, x[:, :3]) is not None
+
+
+def test_offloaded_partial_native_read_releases_all_claimed_slots(tmp_path):
+    block = _offloaded_block(tmp_path, 0.25, hidden=1024, inter=320, experts=64)
+    cache = block.switch_mlp.cache
+    fill = list(range(cache.capacity))
+    routed._ensure_routes(cache, fill, inplace=True)
+    layout = cache.stacked
+    try:
+        cache.stacked = [*layout[:-1], (layout[-1][0], 1 << 42, layout[-1][2])]
+        with pytest.raises(RuntimeError, match="Expert slot read"):
+            routed._ensure_routes(cache, [32, 33], inplace=True)
+        assert not routed.offload_check_pending()
+        assert cache.map[32:34].tolist() == [-1, -1]
+        assert len(cache.free) == 2
+        assert len(cache.slot_of) == cache.capacity - 2
+    finally:
+        cache.stacked = layout
+    routed._ensure_routes(cache, [32, 33], inplace=True)
+    assert cache.map[32:34].tolist() == [cache.slot_of[32], cache.slot_of[33]]
+    assert not cache.free
+
+
+@pytest.mark.parametrize("capacity", [8, 12, 16, 24, 32])
+def test_qwen4_prefill_slots_keep_the_full_table_arithmetic(tmp_path, capacity):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=64, group_size=64)
+    reference = _block(**kw).switch_mlp
+    off = _offloaded_block(tmp_path, capacity / 64, **kw).switch_mlp
+    mx.random.seed(41)
+    for rows in (7, 8, 31, 32, 33, 67):
+        x = mx.random.normal((1, rows, kw["hidden"])).astype(mx.bfloat16)
+        # Below the whole-table threshold several chunks already exceed the
+        # slot threshold. Above it the last chunk may have a single route.
+        rotating = mx.arange(rows * 8).reshape(1, rows, 8) % 64
+        concentrated = mx.minimum(mx.arange(rows), 7)[:, None] * 8 + mx.arange(8)
+        for indices in (rotating, concentrated[None], rotating % 16):
+            desired = reference(x, indices)
+            got = off(x, indices)
+            mx.eval(desired, got)
+            assert _same_bits(desired, got), (capacity, rows)
+
+
+def test_offloaded_router_at_gemv_limit_matches_resident_multirow_call(tmp_path):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=64)
+    resident = _block(**kw)
+    block = _offloaded_block(tmp_path, 0.5, **kw)
+    mx.random.seed(31)
+    x = mx.random.normal((1, 4, 1024)).astype(mx.bfloat16)
+    assert routed.offload_routed(block, x) is None
+    assert _same_bits(block(x), resident(x))
+
+
+@pytest.mark.parametrize("hidden, experts", [(512, 64), (1024, 128), (2048, 256)])
+def test_qwen4_partial_prompt_and_verified_window_use_their_own_arithmetic(
+    tmp_path, hidden, experts
+):
+    kw = dict(hidden=hidden, inter=hidden // 4, top_k=8, experts=experts)
+    resident = _block(**kw)
+    block = _offloaded_block(tmp_path, 0.5, **kw)
+    mx.random.seed(31)
+    x = mx.random.normal((1, 4, hidden)).astype(mx.bfloat16)
+    assert routed._build_offload_plan(block).router_logits is not None
+    with routed.offload_check_scope(prefill=True):
+        tail = block(x)
+    assert _same_bits(tail, resident(x))
+    with routed.offload_check_scope():
+        verified = block(x)
+    expected = mx.concatenate([resident(x[:, t : t + 1]) for t in range(4)], axis=1)
+    assert _same_bits(verified, expected)
+
+
+@pytest.mark.parametrize("slots", [8, 12, 16, 24, 32])
+def test_wide_verification_reuses_one_workspace_across_layers(tmp_path, slots):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    resident = [_block(seed=i, **kw) for i in range(3)]
+    chain = _offloaded_chain(tmp_path, slots / 128, 3, **kw)
+    caches = [v.switch_mlp.cache for v in chain]
+    for cache in caches:
+        cache.map_stacked_fields()
+    work = moe_expert_offload.VerifyWorkspace(caches, 64)
+    mx.random.seed(67)
+    saved = []
+    for rows in (2, 5, 8, 1, 4, 8, 3, 2, 7, 1, 8):
+        if rows * 8 <= slots and saved:
+            mx.eval(saved[-1][0])
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        out = x
+        with routed.offload_check_scope():
+            for layer in chain:
+                update = routed.offload_routed(layer, out)
+                assert update is not None
+                out = out + update
+        if rows * 8 <= slots:
+            mx.eval(out)
+        saved.append((out, x))
+    for y, sample in reversed(saved):
+        ref = _rowwise(resident, sample)
+        mx.eval(y, ref)
+        assert _same_bits(ref, y)
+    assert all(c.verify_workspace is work for c in caches)
+    assert all(len(c.slot_of) <= c.capacity for c in caches)
+    assert not routed.offload_check_pending()
+    assert x.shape[1] == 8
+    with routed.offload_check_scope(prefill=True):
+        assert routed.offload_routed(chain[0], x) is None
+    with routed.offload_check_scope():
+        assert routed.offload_routed(chain[0], mx.concatenate([x, x], axis=1)) is None
+    original = caches[0].mapped_fields[-1]
+    try:
+        caches[0].mapped_fields[-1] = original[:-1]
+        with (
+            pytest.raises(ValueError, match="Invalid mapped expert field"),
+            routed.offload_check_scope(),
+        ):
+            routed.offload_routed(chain[0], x)
+        assert not routed.offload_check_pending()
+    finally:
+        caches[0].mapped_fields[-1] = original
+    with routed.offload_check_scope():
+        out = routed.offload_routed(chain[0], x)
+    assert _same_bits(out + x, _rowwise(resident[:1], x))
+
+
+@pytest.mark.parametrize(
+    "tokens, rows", [(1024, 8), (1153, 12), (1024, 16), (1153, 24), (2048, 32)]
+)
+def test_streamed_experts_match_the_resident_prefill_reduction(tmp_path, tokens, rows):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=64)
+    full = _block(**kw)
+    off = _offloaded_block(tmp_path, rows / 64, **kw)
+    unmapped = mx.zeros((1, tokens, kw["hidden"]), dtype=mx.bfloat16)
+    assert not qwen35_moe_weighted_sum._should_route(off, unmapped, False, 1024)
+    off.switch_mlp.cache.map_stacked_fields()
+    mx.random.seed(372)
+    for length in (tokens, tokens + 1):
+        x = mx.random.normal((1, length, kw["hidden"])).astype(mx.bfloat16)
+        patch = qwen35_moe_weighted_sum
+        assert patch._should_route(off, x, False, 1024)
+        assert not patch._should_route(off, x, True, 1024)
+        assert not patch._should_route(off, x[:, :512], False, 1024)
+        ref = patch._fast_moe(full, x, False)
+        got = patch._fast_moe(off, x, False)
+        mx.eval(ref, got)
+        assert _same_bits(got, ref)
+
+
+def test_mapped_expert_fields_match_resident_and_reject_partial_fields(tmp_path):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    resident = _block(**kw)
+    block = _offloaded_block(tmp_path, 0.25, **kw)
+    cache = block.switch_mlp.cache
+    cache.map_stacked_fields()
+    assert all(not v.flags.writeable for v in cache.mapped_fields)
+    mx.random.seed(107)
+    for rows in (4, 3, 1, 2, 4, 1, 4):
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        with routed.offload_check_scope():
+            out = routed.offload_routed(block, x)
+        reference = mx.concatenate(
+            [resident(x[:, i : i + 1]) for i in range(rows)], axis=1
+        )
+        assert _same_bits(reference, out)
+    previous = cache.mapped_fields[-1]
+    cache.mapped_fields[-1] = previous[:-1]
+    missing = next(e for e in range(cache.n_experts) if e not in cache.slot_of)
+    with pytest.raises(ValueError, match="Invalid mapped expert field"):
+        routed._ensure_routes(cache, [missing], inplace=True)
+    assert cache.map[missing].item() == -1 and missing not in cache.slot_of
+    cache.mapped_fields[-1] = previous
+    routed._ensure_routes(cache, [missing], inplace=True)
+    assert cache.map[missing].item() == cache.slot_of[missing]
+    layout = cache.stacked
+    cache.stacked = [*layout[:-1], (layout[-1][0], 1 << 42, layout[-1][2])]
+    with pytest.raises(ValueError, match="extent"):
+        cache.map_stacked_fields()
+
+
+def test_lazy_wide_output_survives_replacement_of_its_resident_hits(tmp_path):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    reference = _block(**kw)
+    block = _offloaded_block(tmp_path, 0.125, **kw)
+    cache = block.switch_mlp.cache
+    cache.map_stacked_fields()
+    moe_expert_offload.VerifyWorkspace([cache], 64)
+    mx.random.seed(921)
+    wide = mx.random.normal((1, 8, 1024)).astype(mx.bfloat16)
+    routed._ensure_routes(cache, list(range(16)), inplace=True)
+    with routed.offload_check_scope():
+        warm = routed.offload_routed(block, wide)
+    mx.eval(warm)
+    hits = cache.hits
+    with routed.offload_check_scope():
+        delayed = routed.offload_routed(block, wide)
+        assert routed.offload_check_pending()
+    assert cache.hits > hits
+    routed._ensure_routes(cache, list(range(16, 32)), inplace=True)
+    different_call = [reference(wide[:, i : i + 1]) for i in range(8)]
+    assert _same_bits(delayed, mx.concatenate(different_call, axis=1))
+
+
+@pytest.mark.parametrize("length", [1024, 1153, 4096])
+def test_prefill_and_lazy_verify_single_shared_table(tmp_path, length):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    ref = _block(**kw)
+    block = _offloaded_block(tmp_path, 8 / 128, **kw)
+    cache = block.switch_mlp.cache
+    cache.map_stacked_fields()
+    work = moe_expert_offload.VerifyWorkspace([cache], 64)
+    mx.random.seed(877)
+    x = mx.random.normal((1, length, 1024)).astype(mx.bfloat16)
+    wide = x[:, :8]
+    with routed.offload_check_scope():
+        first = routed.offload_routed(block, wide)
+    prev = cache.misses
+    result = qwen35_moe_weighted_sum._fast_moe(block, x, False)
+    assert cache.misses - prev > 64
+    with routed.offload_check_scope():
+        following = routed.offload_routed(block, -wide)
+    assert _same_bits(first + wide, _rowwise([ref], wide))
+    assert _same_bits(result, qwen35_moe_weighted_sum._fast_moe(ref, x, False))
+    assert _same_bits(following - wide, _rowwise([ref], -wide))
+    # Only eight experts around the group boundary, with a thin last run.
+    indices = mx.broadcast_to(mx.arange(60, 68), (1, length, 8))
+    indices[0, -1, -1] = 127
+    scores = mx.broadcast_to(mx.array(0.125), indices.shape)
+    project = qwen35_moe_weighted_sum._native_switch_weighted_sum
+    combine = qwen35_moe_weighted_sum._native_weighted_sum()
+    got = project(block.switch_mlp, x, indices, scores, combine)
+    expected = project(ref.switch_mlp, x, indices, scores, combine)
+    assert _same_bits(got, expected)
+    work.finish()
+
+
+@pytest.mark.parametrize("m4", [False, True])
+def test_qwen4_prefill_slots_publish_the_measured_memory_step(tmp_path, monkeypatch, m4):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    block = _offloaded_block(tmp_path, 8 / 128, **kw)
+    cache = block.switch_mlp.cache
+    embedding = SimpleNamespace(ngram_embedding=SimpleNamespace(prepare_cpu=lambda _: None))
+    layer = SimpleNamespace(ple=SimpleNamespace(ple_embedding=embedding))
+    language = SimpleNamespace(
+        args=SimpleNamespace(num_experts_per_tok=8),
+        model=SimpleNamespace(layers=[None, layer]),
+    )
+    monkeypatch.setattr(qwen4_ane_prefill, "is_m4_max", lambda: m4)
+    qwen4_ane_prefill.prepare_mapped_decode(SimpleNamespace(language_model=language), [cache])
+    assert getattr(language, "_omlx_expert_prefill_step", None) == (4096 if m4 else None)
+    assert language._omlx_copy_room == (15 if m4 else 7)
+    assert cache.verify_workspace.capacity == (128 if m4 else 64)
+
+
+@pytest.mark.parametrize(
+    "slots, workspace, copies", [(49, 64, 7), (64, None, 7), (128, None, 15)]
+)
+def test_qwen4_copy_budget_includes_shared_verification_slots(
+    tmp_path, slots, workspace, copies
+):
+    blocks = _offloaded_chain(
+        tmp_path, 0.5, 2, hidden=128, inter=128, top_k=8, experts=256
+    )
+    caches = [block.switch_mlp.cache for block in blocks]
+    caches[1].release_slots(slots)
+    assert [cache.capacity for cache in caches] == [128, slots]
+    embedding = SimpleNamespace(ngram_embedding=SimpleNamespace(prepare_cpu=lambda _: None))
+    layer = SimpleNamespace(ple=SimpleNamespace(ple_embedding=embedding))
+    language = SimpleNamespace(
+        args=SimpleNamespace(num_experts_per_tok=8),
+        model=SimpleNamespace(layers=[None, layer]),
+    )
+    qwen4_ane_prefill.prepare_mapped_decode(SimpleNamespace(language_model=language), caches)
+    assert language._omlx_copy_room == copies
+    for cache in caches:
+        assert len(cache.mapped_fields) == 9
+        if workspace is None:
+            assert cache.verify_workspace is None
+        else:
+            assert cache.verify_workspace is caches[0].verify_workspace
+            assert cache.verify_workspace.capacity == workspace
+
+
+def test_wide_verification_rejects_partial_shader_substitutions():
+    for source in (routed._GATE_UP_ROUTED, routed._DOWN_TAIL):
+        missing_route = source.replace("rhs[slot]", "rhs[0]", 1)
+        missing_operand = source.replace("w, scales, biases", "w, s, b", 1)
+        for changed in (missing_route, missing_operand):
+            with pytest.raises(ValueError, match="kernel layout"):
+                routed._window_experts(changed)
+
+
+def test_wide_verification_does_not_attach_part_of_an_incompatible_pool(tmp_path):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=64)
+    block = _offloaded_block(tmp_path, 8 / 64, **kw)
+    cache = block.switch_mlp.cache
+    other = SimpleNamespace(
+        _slot_specs=cache._slot_specs, qparams=cache.qparams, n_experts=128, stacked=[]
+    )
+    with pytest.raises(ValueError, match="Mismatched expert layouts"):
+        moe_expert_offload.VerifyWorkspace([cache, other], 64)
+    assert cache.verify_workspace is None
+
+
+@pytest.mark.parametrize("width", [64, 128])
+def test_wide_verification_can_omit_per_layer_weight_retention(tmp_path, width):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    reference = [_block(seed=i, **kw) for i in range(3)]
+    chain = _offloaded_chain(tmp_path, 8 / 128, 3, **kw)
+    caches = [b.switch_mlp.cache for b in chain]
+    for c in caches:
+        c.map_stacked_fields()
+    work = moe_expert_offload.VerifyWorkspace(caches, width)
+    work.share_all(caches)
+    assert all(routed._build_offload_plan(b).router_logits is not None for b in chain)
+    mx.random.seed(822)
+    delayed = []
+    for length in (1, 8, 2, width // 8, 1, 5, 4, 7, 3, width // 8 - 1, 1, 1):
+        x = mx.random.normal((1, length, 1024)).astype(mx.bfloat16)
+        y = x
+        with routed.offload_check_scope():
+            for layer in chain:
+                value = routed.offload_routed(layer, y)
+                assert value is not None
+                y = y + value
+        delayed.append((x, y))
+    assert work.previous is not None
+    assert not routed.offload_check_pending()
+    for i in (2, 1, 0):
+        x = mx.random.normal((1, 1024, 1024)).astype(mx.bfloat16)
+        got = qwen35_moe_weighted_sum._fast_moe(chain[i], x, False)
+        expected = qwen35_moe_weighted_sum._fast_moe(reference[i], x, False)
+        assert _same_bits(got, expected)
+        for n in (1, 8, 31, 32, 33, 192):
+            indices = mx.arange(n * 8).reshape(1, n, 8) % 128
+            current = x[:, :n]
+            got = chain[i].switch_mlp(current, indices)
+            assert caches[i].resident is work.template and not caches[i].slot_of
+            assert _same_bits(got, reference[i].switch_mlp(current, indices))
+    expected = [_rowwise(reference, x) for x, y in delayed]
+    for (_, y), ref in zip(reversed(delayed), reversed(expected)):
+        assert _same_bits(y, ref)
+    x = mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)
+    # Two independent, unsynchronised calls outside the deferred scope.
+    first = routed.offload_routed(chain[0], x)
+    second = routed.offload_routed(chain[1], -x)
+    assert _same_bits(second - x, _rowwise(reference[1:2], -x))
+    assert _same_bits(first + x, _rowwise(reference[:1], x))
+    work.finish()
+    assert all(c.resident is work.template and c._views is None for c in caches)
+    assert all(not c.slot_of and c.hits >= 0 and c.misses > 0 for c in caches)
+    for triple in work.template.values():
+        for array in triple:
+            assert not mx.any(array != 0).item()
+
+
+def test_wide_verification_transient_failure_keeps_the_next_result_valid(tmp_path):
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=128)
+    reference = _block(**kw)
+    block = _offloaded_block(tmp_path, 8 / 128, **kw)
+    cache = block.switch_mlp.cache
+    work = moe_expert_offload.VerifyWorkspace([cache], 64)
+    with pytest.raises(ValueError, match="empty fixed-size"):
+        work.share_all([cache])
+    cache.map_stacked_fields()
+    work.share_all([cache])
+    assert routed._build_offload_plan(block).router_logits is not None
+    x = mx.random.normal((1, 3, 1024)).astype(mx.bfloat16)
+    previous = cache.mapped_fields[-1]
+    try:
+        cache.mapped_fields[-1] = previous[:-1]
+        with pytest.raises(ValueError, match="Invalid mapped expert field"):
+            block.switch_mlp(x, mx.arange(24).reshape(1, 3, 8))
+        assert cache.resident is work.template and not cache.slot_of
+        with (
+            pytest.raises(ValueError, match="Invalid mapped expert field"),
+            routed.offload_check_scope(),
+        ):
+            routed.offload_routed(block, x)
+    finally:
+        cache.mapped_fields[-1] = previous
+    assert not routed.offload_check_pending()
+    with routed.offload_check_scope():
+        actual = routed.offload_routed(block, x)
+    assert _same_bits(_rowwise([reference], x), x + actual)
+
+
+def test_wide_verification_rejects_router_gemv_boundary_before_reading(tmp_path):
+    # At K == 16 * N the router cannot use multi-row verify arithmetic.
+    kw = dict(hidden=1024, inter=256, top_k=8, experts=64)
+    block = _offloaded_block(tmp_path, 8 / 64, **kw)
+    cache = block.switch_mlp.cache
+    cache.map_stacked_fields()
+    work = moe_expert_offload.VerifyWorkspace([cache], 64)
+    work.share_all([cache])
+    assert routed._build_offload_plan(block).router_logits is None
+    with routed.offload_check_scope():
+        for width in (3, 8):
+            x = mx.zeros((1, width, 1024), mx.bfloat16)
+            assert routed.offload_routed(block, x) is None
+            assert not routed.offload_check_pending()
+    assert not cache.misses and not cache.hits and work.previous is None
+
+
+@pytest.mark.parametrize("experts,hidden", [(128, 1024), (256, 2048)])
+def test_streamed_experts_short_blocks_do_not_allocate_private_slots(
+    tmp_path, monkeypatch, experts, hidden
+):
+    kw = dict(hidden=hidden, inter=hidden // 4, top_k=8, experts=experts)
+    reference = _block(**kw).switch_mlp
+    switch = _offloaded_block(tmp_path, 8 / experts, **kw).switch_mlp
+    cache = switch.cache
+    cache.map_stacked_fields()
+    work = moe_expert_offload.VerifyWorkspace([cache], 128)
+    work.share_all([cache])
+    # A worst-case window fills every slot. All source experts differ.
+    work.read(cache, list(range(128)))
+    assert list(work.lookup[:128]) == list(range(128))
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Private slots allocated for grouped prefill")
+
+    monkeypatch.setattr(cache, "_allocate", unexpected)
+    mx.random.seed(821)
+    edge = experts // 2
+    for n in (1, 2, 7, 8, 9, 31, 32, 33, edge - 1, edge, edge + 1, 511, 1023):
+        x = mx.random.normal((1, n, hidden)).astype(mx.bfloat16)
+        flat = mx.arange(n * 8).reshape(1, n, 8)
+        concentrated = mx.broadcast_to(mx.arange(8), flat.shape)
+        concentrated[0, -1, -1] = experts - 1
+        for ids in (flat * 17 % experts, concentrated):
+            before = cache.misses
+            actual = switch(x, ids)
+            assert cache.misses - before >= len(set(ids.flatten().tolist()))
+            assert _same_bits(actual, reference(x, ids)), (experts, n)
+    assert not cache.slot_of and not cache.hits and cache.resident is work.template
+
+
+def test_mapped_expert_fields_share_their_shard_but_respect_each_extent(tmp_path):
+    path = tmp_path / "experts.bin"
+    path.write_bytes(bytes(range(64)))
+    regions = {}
+    with path.open("rb") as f:
+        fd = f.fileno()
+        first = SimpleNamespace(n_experts=2, stacked=[(fd, 3, 7), (fd, 34, 2)])
+        last = SimpleNamespace(n_experts=2, stacked=[(fd, 56, 4)])
+        for cache in (first, last):
+            moe_expert_offload.ExpertCache.map_stacked_fields(cache, regions)
+        assert list(regions) == [fd]
+        assert first.mapped_fields[0].base.obj is last.mapped_fields[0].base.obj
+        assert not first.mapped_fields[0].flags.writeable
+        last.stacked = [(fd, 57, 4)]
+        with pytest.raises(ValueError, match="extent"):
+            moe_expert_offload.ExpertCache.map_stacked_fields(last, regions)
+    regions.clear()
+    assert first.mapped_fields[0].tobytes() == bytes(range(3, 17))
+    assert first.mapped_fields[1].tobytes() == bytes(range(34, 38))
+    assert last.mapped_fields[0].tobytes() == bytes(range(56, 64))

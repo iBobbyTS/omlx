@@ -326,11 +326,12 @@ def ane_profile_snapshot() -> dict[str, dict[str, float]]:
         return {}
     values = list(_ext.ane_profile_snapshot())
     width = len(_ANE_PROFILE_KEYS)
-    if len(values) != 2 * width:
+    categories = ("mlp", "gdn", "gdn_output", "qsa")
+    if len(values) not in (2 * width, len(categories) * width):
         return {}
     return {
         name: dict(zip(_ANE_PROFILE_KEYS, values[index * width : (index + 1) * width]))
-        for index, name in enumerate(("mlp", "gdn"))
+        for index, name in enumerate(categories[: len(values) // width])
     }
 
 
