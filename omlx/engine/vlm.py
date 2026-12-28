@@ -1331,7 +1331,7 @@ def _prepare_vlm_weights_on_load(model_dir: Path, settings):
             and not getattr(settings, "activation_fp16_enabled", False)
             and not getattr(settings, "lora_adapter", None)
             and getattr(settings, "moe_gate_up_fusion_enabled", True) is not False
-            and set(model) == {"vision_tower", "language_model", "mtp"}
+            and qwen4_ane_prefill.matches_text_layout(model, settings)
             and is_m4_max()
             and qwen4_ane_prefill.supports_pipeline(model, settings)
         ):
@@ -2087,12 +2087,11 @@ class VLMBatchedEngine(BaseEngine):
         settings = self._model_settings
         if (
             self.model_type == "qwen4_moe"
-            and getattr(settings, "mtp_enabled", False)
             and getattr(settings, "qwen4_ple_ssd_offload", False)
             and not getattr(settings, "activation_fp16_enabled", False)
             and not getattr(settings, "lora_adapter", None)
             and isinstance(model, dict)
-            and set(model) == {"vision_tower", "language_model", "mtp"}
+            and qwen4_ane_prefill.matches_text_layout(model, settings)
         ):
             if (
                 getattr(self, "_moe_offload_wrapped", 0) in (40, 41)
@@ -2105,7 +2104,8 @@ class VLMBatchedEngine(BaseEngine):
                 if self._mapped_input_bytes:
                     logger.info("Qwen4 token embeddings use the existing PLE mapping")
             model_loading.materialize_lazy_state(model.language_model)
-            model_loading.materialize_lazy_state(model.mtp)
+            if "mtp" in model:
+                model_loading.materialize_lazy_state(model.mtp)
             self._vision_loader = threading.current_thread()
             logger.info("Qwen4 vision weights deferred until media input")
             return

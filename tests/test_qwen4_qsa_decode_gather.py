@@ -1746,3 +1746,67 @@ def test_partition_decode_preserves_visible_rows_with_reserved_or_strided_cache(
         assert mx.array_equal(
             result[:, :, i : i + 1].view(mx.uint16), expected.view(mx.uint16)
         ).item()
+
+
+@pytest.mark.skipif(not language.is_m4_max(), reason="M4 Max attention layout")
+@pytest.mark.parametrize("past,rows", [(2051, 2), (16258, 3), (32768, 8)])
+def test_qwen4_single_step_and_window_choose_the_same_near_cutoff_blocks(past, rows):
+    # Four half-ULP increments near the cutoff exercise different FP32 groupings.
+    query = mx.zeros((1, 4, rows, 128), dtype=mx.bfloat16)
+    query[:, 0, :, :] = 1
+    bank = mx.zeros((1, (past + rows) // 4, 128), dtype=mx.bfloat16)
+    bank[0, 0, 0] = 1
+    bank[0, 0, 1] = 2**-23
+    bank[0, 1, 0] = 1
+    bank[0, 1, 4:8] = 2**-24
+    bank[0, 2:513, 0] = 2
+    packed = language.qsa_partition
+    width = packed.partitions(past, rows)
+    assert packed.partitions(past, 1) == width
+    full = packed.packed_mask(query, bank, past, width)
+    for i in range(rows):
+        n = past + i + 1
+        single = packed.packed_mask(
+            query[:, :, i : i + 1], bank[:, : n // 4], n - 1, width
+        )
+        assert mx.array_equal(full[i], single[0]).item()
+
+
+@pytest.mark.skipif(not language.is_m4_max(), reason="M4 Max attention layout")
+@pytest.mark.parametrize("past", [8190, 32766, 65534])
+def test_qwen4_across_partition_boundary_keeps_the_same_causal_selection(past):
+    packed = language.qsa_partition
+    rows = 5
+    mx.random.seed(2348)
+    q = mx.random.normal((1, 4, rows, 128), dtype=mx.bfloat16)
+    bank = mx.random.normal((1, (past + rows) // 4, 128), dtype=mx.bfloat16)
+    assert packed.partitions(past, rows) is None
+    width = packed.partitions(past + rows - 1, 1)
+    window = packed.expanded_mask(q, bank, past, width)
+    for i in range(rows):
+        n = past + i + 1
+        single = packed.expanded_mask(
+            q[:, :, i : i + 1], bank[:, : n // 4], n - 1, packed.partitions(n - 1, 1)
+        )
+        assert mx.array_equal(window[:, :, i : i + 1, :n], single).item()
+        assert window[0, 0, i].sum().item() == 2048 + (n % 4)
+        assert not window[0, 0, i, n:].any().item()
+
+
+@pytest.mark.parametrize("n", [2, 7, 16])
+def test_draft_final_query_commits_every_key_and_advances_once(n):
+    past = 3001
+    config, attn, (reference, draft) = _attention_and_caches(past)
+    x = mx.random.normal((1, n, config.hidden_size), dtype=mx.bfloat16)
+    pos = mx.arange(past, past + n, dtype=mx.int32)[None]
+    full = attn._gathered_text_prefill(x, reference, pos)
+    tail = attn._gathered_text_decode(x, draft, pos, last_draft=True)
+    assert tail.shape == full[:, -1:].shape
+    assert draft.offset == reference.offset == past + n
+    for a, b in zip(reference.state, draft.state, strict=True):
+        assert mx.array_equal(a, b).item()
+    one = mx.random.normal((1, 1, config.hidden_size), dtype=mx.bfloat16)
+    next_pos = mx.array([[past + n]], dtype=mx.int32)
+    expected = attn._gathered_text_decode(one, reference, next_pos)
+    actual = attn._gathered_text_decode(one, draft, next_pos)
+    assert mx.array_equal(expected, actual).item()

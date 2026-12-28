@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -254,6 +255,42 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
         dflash.load_dflash_drafter("draft", _tiny_target())
 
 
+def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [1, 3]
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    config.update(num_target_layers=None, is_causal=True)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    target = _tiny_target()
+    target.language_model.model_type = "qwen4_moe_text"
+    draft = dd.load_dflash_drafter(str(tmp_path), target, window_size=3)
+    assert draft.model.config.num_target_layers == TARGET_LAYERS
+
+    masks = []
+    attention = mx.fast.scaled_dot_product_attention
+
+    def record(*args, mask, **kwargs):
+        masks.append(mask[0, 0].tolist())
+        return attention(*args, mask=mask, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    state = SimpleNamespace(uid=0, depth=3)
+    hidden = [mx.zeros((1, 2, HIDDEN)) for _ in range(2)]
+    draft.draft([(None, state, hidden, mx.array([9]), None)])
+    assert [[i for i, valid in enumerate(row) if valid] for row in masks[0]] == [
+        [0, 1, 6],
+        [1, 6, 7],
+        [6, 7, 8],
+        [7, 8, 9],
+    ]
+    with pytest.raises(ValueError, match="num_target_layers"):
+        DFlash2Config.from_dict(config)
+
+
 def _captured(n, seed):
     mx.random.seed(seed)
     return [mx.random.normal((1, n, HIDDEN)) for _ in TARGET_LAYER_IDS]
@@ -395,6 +432,31 @@ def test_pending_captures_stay_within_the_window():
         drafts.append(state.drafts.tolist())
     assert drafts[0] == drafts[1]
     assert kept.context_length(0) == tail.context_length(0) == 30
+
+
+def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
+    single, reference = _tiny_drafter(), _tiny_drafter()
+    for drafter in (single, reference):
+        drafter.causal = drafter.query_windows = True
+        drafter._window_size = 300
+
+    plan = [{0: (125, 2)}, {0: (7, 3)}, {0: (8, 4), 1: (3, 5)}, {0: (170, 6)}]
+    for cycle, jobs in enumerate(plan):
+        expected = _run_cycles(reference, [{**jobs, 2: (1, 9)}], cycle)[0]
+        actual = _run_cycles(single, [jobs], cycle)[0]
+        assert actual == {uid: expected[uid] for uid in jobs}
+        if cycle == 0:
+            assert single._cohort.pos.shape == (1, 128)
+            state = SimpleNamespace(uid=0)
+            assert single.predraft(
+                None, state, _captured(7, seed=5), mx.array([1]), mx.array([3])
+            )
+            single.discard_predraft()
+            assert single._cohort.pos[0, 125:132].tolist() == [-1] * 7
+        elif cycle == 1:
+            assert single._cohort.pos[0, :132].tolist() == list(range(132))
+        else:
+            assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
 
 
 def test_release_detaches_rows_and_new_cohort_reuses_ring():
@@ -923,6 +985,11 @@ def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
     assert dd.resolve_block_size(model, None, max_rows=8) == 8
     with pytest.raises(ValueError):
         dd.resolve_block_size(model, 1)
+    causal = SimpleNamespace(
+        config=SimpleNamespace(block_size=8, is_causal=True), candidate_selector=None
+    )
+    assert dd.resolve_block_size(causal, None) == 4
+    assert dd.resolve_block_size(causal, 8) == 8
 
 
 def test_verify_mode_selects_adaptive_depth():
@@ -1369,3 +1436,90 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_greedy_dflash_confidence_tracks_top_candidate_without_changing_pick():
+    selector = _Selector(128, 32, 32)
+    states = mx.zeros((1, 2, 32))
+    logits = mx.zeros((1, 2, 128))
+    logits[0, 1, 13] = 16.0
+    anchors = mx.array([3], dtype=mx.int32)
+    scores = []
+    plain = selection.select_fused(selector, states, logits, anchors, [None])
+    candidate = selection.select_fused(
+        selector, states, logits, anchors, [None], confidence=scores
+    )
+    assert candidate[0][0].tolist() == plain[0][0].tolist()
+    assert scores[0].tolist() == pytest.approx(
+        [1 / 16, 1 / (1 + 15 * math.exp(-16))], abs=1e-6
+    )
+
+
+def test_greedy_selector_maps_local_candidates_before_scoring_edges():
+    mx.random.seed(82)
+    selector = _Selector(1024, 64, 32)
+    selector.update(nn.utils.tree_map(lambda p: (3 * p).astype(mx.bfloat16), selector.parameters()))
+    states = mx.random.normal((1, 7, 32), dtype=mx.bfloat16)
+    subset = mx.arange(302, 814, 2, dtype=mx.int32)
+    logits = mx.random.normal((1, 7, 256)) * 3
+    entire = mx.full((1, 7, 1024), -float("inf"))
+    entire[0, :, subset] = logits[0]
+    anchors = mx.array([713], dtype=mx.int32)
+    full_scores, slim_scores = [], []
+    result = selection.select_fused(
+        selector, states, logits, anchors, [None],
+        confidence=slim_scores, proposal_ids=subset,
+    )
+    expected = selection.select_fused(
+        selector, states, entire, anchors, [None], confidence=full_scores
+    )
+    assert result[0][0].tolist() == expected[0][0].tolist()
+    assert slim_scores[0].tolist() == pytest.approx(full_scores[0].tolist(), abs=1e-5)
+
+
+@pytest.mark.parametrize("active", [1, 4, 8])
+def test_sliding_draft_positions_exclude_unaccepted_tail_and_wrap(active):
+    from omlx.speculative.dflash import kernels
+    prior = mx.array([list(range(32, 64))], dtype=mx.int32)
+    start = 62
+    actual, mask = kernels.ring_positions(
+        prior, mx.array([start]), 8, mx.array([start + active]), 24, 8
+    )
+    expected = list(range(32, 64))
+    for i in range(8):
+        expected[(start + i) % 32] = start + i
+    assert actual.tolist() == [expected]
+    assert prior.tolist() == [list(range(32, 64))]
+    for j in range(8):
+        row = [start + active + j - 24 <= p < start + active for p in expected]
+        assert mask[0, 0, j].tolist() == row + [i <= j for i in range(8)]
+
+
+def test_greedy_single_draft_keeps_only_confirmed_history_after_discard():
+    preview, reference = _tiny_drafter(), _tiny_drafter()
+    for drafter in (preview, reference):
+        drafter.causal = drafter.query_windows = True
+        drafter._window_size = 19
+        drafter.seed(0, _captured(15, seed=231))
+    state = SimpleNamespace(uid=0, confidence=None, proposal_rows=None)
+    for cycle, count in enumerate([3, 2, 1, 4, 2, 1, 3, 4, 1, 2]):
+        rows = _captured(BLOCK, seed=499 + cycle)
+        anchor = mx.array([cycle + 2], dtype=mx.uint32)
+        for d in (reference, preview):
+            state.preview = d is preview
+            if cycle:
+                assert d.predraft(None, state, rows, mx.array([count]), anchor)
+            if cycle and cycle % 3 != 0:
+                d.adopt_predraft(state, count)
+            else:
+                if cycle:
+                    d.discard_predraft()
+                d.draft([(None, state, [t[:, :count] for t in rows], anchor, None)])
+            if d is reference:
+                intended = state.drafts.tolist()
+            else:
+                assert state.drafts.tolist() == intended
+        assert mx.array_equal(preview._cohort.pos, reference._cohort.pos).item()
+        for series in ("keys", "values"):
+            for left, right in zip(getattr(preview._cohort, series), getattr(reference._cohort, series), strict=True):
+                assert mx.array_equal(left, right).item()

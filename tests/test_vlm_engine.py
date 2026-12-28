@@ -3972,15 +3972,20 @@ class TestNativeVideo:
 
 
 @pytest.mark.parametrize("recast", [False, True])
-def test_qwen4_materializes_media_on_the_original_loader_thread(recast):
+@pytest.mark.parametrize("external", [False, True])
+def test_qwen4_materializes_media_on_the_original_loader_thread(recast, external):
     settings = SimpleNamespace(
-        mtp_enabled=True, qwen4_ple_ssd_offload=True, activation_fp16_enabled=recast
+        mtp_enabled=not external,
+        dflash_enabled=external,
+        dflash_draft_model="draft" if external else None,
+        qwen4_ple_ssd_offload=True,
+        activation_fp16_enabled=recast,
     )
     engine = _make_engine(model_settings=settings)
     model = nn.Module()
     model.config = SimpleNamespace(model_type="qwen4_moe")
     engine._vlm_model = model
-    parts = ("vision_tower", "language_model", "mtp")
+    parts = ("vision_tower", "language_model") + (() if external else ("mtp",))
     visits = []
 
     def load():
@@ -4008,7 +4013,7 @@ def test_qwen4_materializes_media_on_the_original_loader_thread(recast):
             assert engine.deferred_weight_bytes() == 0
         else:
             assert engine.deferred_weight_bytes() == 16
-            assert visits == [(owner, model.language_model), (owner, model.mtp)]
+            assert visits == [(owner, model[k]) for k in parts[1:]]
             worker.submit(engine._ensure_vision_state).result()
             assert visits[-1] == (owner, model.vision_tower)
             assert engine.deferred_weight_bytes() == 0

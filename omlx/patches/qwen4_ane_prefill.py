@@ -3,6 +3,8 @@
 
 import logging
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -17,6 +19,21 @@ logger = logging.getLogger(__name__)
 OUTPUT_MIN_ROWS = 1280
 QUERY_MIN_ROWS = 1024
 PROFILE_CATEGORY = {"shared": 0, "vz": 1, "out": 2, "query": 3}
+
+
+def uses_block_draft(settings):
+    """Identify the external drafter without enabling the embedded MTP head."""
+    return bool(
+        getattr(settings, "dflash_enabled", False)
+        and getattr(settings, "dflash_draft_model", None)
+    )
+
+
+def matches_text_layout(model, settings):
+    """Check the lazy parameter roots before deferring the vision tower."""
+    if getattr(settings, "mtp_enabled", False):
+        return set(model) == {"vision_tower", "language_model", "mtp"}
+    return uses_block_draft(settings) and set(model) == {"vision_tower", "language_model"}
 
 
 def supports_pipeline(model, settings):
@@ -41,7 +58,7 @@ def supports_mapped_decode(model, settings):
     """Check the checkpoint and PLE geometry shared by all expert placements."""
     config = model.language_model.args
     return (
-        settings.mtp_enabled
+        (settings.mtp_enabled or uses_block_draft(settings))
         and settings.qwen4_ple_ssd_offload
         and qwen4_mapped_geometry(vars(config))
         and getattr(model.language_model.lm_head, "bits", None) == 6
@@ -75,35 +92,41 @@ class _Bank:
         self.tile = tile
         self.owner = weakref.ref(owner)
         self.programs = None
+        self.pending = None
+
+    def builder(self):
+        if self.kind == "shared":
+            bank = ane._ext.AneFusedBankBuilder(self.tile)
+            for ref in self.modules:
+                bank.add(*_dequantize_shared(ref().shared_expert))
+        else:
+            bank = ane._ext.AneLinearBankBuilder(self.tile, True)
+            for ref in self.modules:
+                module = ref()
+                if self.kind == "vz":
+                    weight = mx.concatenate(
+                        [
+                            _weight(module.in_proj_qkv)[2 * module.key_dim :],
+                            _weight(module.in_proj_z),
+                        ]
+                    )
+                else:
+                    projection = (
+                        module.q_proj if self.kind == "query" else module.out_proj
+                    )
+                    weight = _weight(projection)
+                weight = mx.contiguous(weight)
+                mx.eval(weight)
+                bank.add(weight)
+                del weight
+        return bank
 
     def program(self, index):
-        # Only the model's MLX executor prepares and publishes procedures.
         if self.programs is None:
-            if self.kind == "shared":
-                bank = ane._ext.AneFusedBankBuilder(self.tile)
-                for ref in self.modules:
-                    bank.add(*_dequantize_shared(ref().shared_expert))
+            if self.pending is None:
+                self.programs = self.builder().compile(0, 0, len(self.modules))
             else:
-                bank = ane._ext.AneLinearBankBuilder(self.tile, True)
-                for ref in self.modules:
-                    module = ref()
-                    if self.kind == "vz":
-                        weight = mx.concatenate(
-                            [
-                                _weight(module.in_proj_qkv)[2 * module.key_dim :],
-                                _weight(module.in_proj_z),
-                            ]
-                        )
-                    else:
-                        projection = (
-                            module.q_proj if self.kind == "query" else module.out_proj
-                        )
-                        weight = _weight(projection)
-                    weight = mx.contiguous(weight)
-                    mx.eval(weight)
-                    bank.add(weight)
-                    del weight
-            self.programs = bank.compile(0, 0, len(self.modules))
+                self.programs = self.pending.result()
             owner = self.owner()
             owner._omlx_ane_resident_program_count += 1
             category = PROFILE_CATEGORY[self.kind]
@@ -112,6 +135,51 @@ class _Bank:
                 "Qwen4 loaded %s bank with %d procedures", self.kind, len(self.programs)
             )
         return self.programs[index]
+
+
+class _PrefillPreparation:
+    def __init__(self, minimum, tile, boundary, banks):
+        self.minimum = minimum
+        self.tile = tile
+        self.boundary = boundary
+        self.banks = tuple(banks)
+
+    @contextmanager
+    def start(self, hidden, attention=None, mask=None, cache=None, positions=None):
+        rows = hidden.shape[1]
+        eligible = (
+            hidden.shape[0] == 1
+            and self.minimum <= rows <= self.tile
+            and hidden.dtype in (mx.float16, mx.bfloat16)
+        )
+        missing = [
+            b for b in self.banks
+            if eligible and b.programs is None
+            and (b.kind != "out" or rows >= OUTPUT_MIN_ROWS)
+            and (
+                b.kind != "query"
+                or (
+                    rows >= QUERY_MIN_ROWS
+                    and attention._gathered_text_prefill_eligible(
+                        hidden, mask, cache, positions, None, False
+                    )
+                )
+            )
+        ]
+        if not missing:
+            yield None
+            return
+        # Keep all MLX reads on the model thread. Only native builders
+        # holding private copies of the weights may cross this boundary.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                for b in missing:
+                    builder = b.builder()
+                    b.pending = pool.submit(builder.compile, 0, 0, len(b.modules))
+                yield self.boundary
+            finally:
+                for b in missing:
+                    b.pending = None
 
 
 @dataclass
@@ -199,6 +267,18 @@ def enable_pipeline(model, settings):
     for module, program in zip(blocks, shared, strict=True):
         module._omlx_qwen4_ane = Projections(program, minimum)
 
+    group = {}
+    for layer in layers:
+        mixer = layer.linear_attn if layer.is_linear else layer.self_attn
+        for module in (mixer, layer.mlp):
+            pair = getattr(module, "_omlx_qwen4_ane", None)
+            if pair is not None:
+                group[pair.model.bank] = None
+                if pair.model1 is not None:
+                    group[pair.model1.bank] = None
+    model.language_model.model._omlx_prefill_banks = _PrefillPreparation(
+        minimum, tile, boundary, group
+    )
     model._omlx_qwen4_ane_layout = {
         "minimum": minimum,
         "output_minimum": max(minimum, OUTPUT_MIN_ROWS),

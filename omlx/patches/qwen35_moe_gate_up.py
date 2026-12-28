@@ -344,7 +344,9 @@ def _ensure_call_patch() -> None:
 @contextmanager
 def prefetch_resident_experts(model, path):
     """Read stacked affine experts directly into their final fused layout."""
-    expected = len(model.language_model.model.layers) + len(model.mtp.layers)
+    expected = len(model.language_model.model.layers)
+    if "mtp" in model:
+        expected += len(model.mtp.layers)
     tables = moe_expert_offload.resident_expert_tables(model, path, expected)
     if not tables or any(
         type(glu) is not VLMSwitchGLU or not _can_fuse(glu) for glu, _ in tables

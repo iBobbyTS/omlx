@@ -3982,6 +3982,12 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     drafter.context_copy = True
     copies = []
 
+    def predraft(batch, state, captured, count, anchor):
+        assert not state.copy_drafts
+        return False
+
+    monkeypatch.setattr(drafter, "predraft", predraft, raising=False)
+
     def propose(self, limit):
         done = len(self._ids) - len(prompt)
         copied = list(expected[0][done : done + limit])
@@ -4001,6 +4007,31 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     # Copy cycles feed their committed rows without drafting a block.
     for uid in terminal:
         assert drafter.fed[uid] == len(output[uid])
+
+
+@pytest.mark.parametrize("align", [0, 8])
+def test_shared_block_drafts_with_context_copy(monkeypatch, align):
+    prompts, limits = [[1, 2], [10, 11]], [30, 30]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits)
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = align
+    drafter = model._omlx_drafter
+    drafter.context_copy = True
+    cohorts = []
+
+    def predraft_batch(items):
+        cohorts.append([len(row.tokens[0]) for row, _, _, _, _ in items])
+        return False
+
+    monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
+    output, _ = generate(model, prompts, limits)
+    assert output == expected
+    assert cohorts
+    assert all(len(group) == 2 for group in cohorts)
+    if align:
+        assert all(n // align == (n + 3) // align for group in cohorts for n in group)
 
 
 class IllegalThenLegalDrafter(TableDrafter):
@@ -4099,6 +4130,34 @@ def test_block_drafter_clips_sampled_draft_distributions():
     assert output[1] == list(range(12, 42))
     assert {r.finish_reason for r in terminal.values()} == {"length"}
     assert min(width for _, width in _verify_widths(model)) < 6
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
+    verify = bg._verify_stochastic
+
+    def redrawn(*args, **kwargs):
+        packet = verify(*args, **kwargs)
+        return mx.concatenate([packet[:-1], mx.zeros((1,), dtype=mx.int32)])
+
+    monkeypatch.setattr(bg, "_verify_stochastic", redrawn)
+    model = _drafted_counting_model(2)
+    drafter = model._omlx_drafter
+    calls = []
+    drafter.predraft = lambda *args: calls.append("predraft") or True
+    drafter.predraft_batch = lambda items: calls.append("predraft") or True
+    drafter.adopt_predraft = lambda *args: calls.append("adopt")
+    drafter.adopt_predraft_batch = lambda *args: calls.append("adopt")
+    drafter.discard_predraft = lambda: calls.append("discard")
+    prompts = [[1, 2], [10, 11]][:rows]
+    generate(
+        model,
+        prompts,
+        [12] * rows,
+        samplers=[make_sampler(temp=0.7, top_p=0.9) for _ in prompts],
+    )
+    assert "predraft" in calls
+    assert "adopt" not in calls
 
 
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
@@ -5627,6 +5686,24 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
 
 
+@pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
+def test_block_drafter_widens_after_one_matched_window(short_match, width):
+    source = list(range(100, 180))
+    history = source + source[:16]
+    model = _model("qwen4")
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=short_match)
+    batch = SimpleNamespace(
+        model=model, tokens=[history], max_tokens=[128], _num_tokens=[0]
+    )
+    state = SimpleNamespace(context_copy=None)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
+    state.context_copy.observe(1, width)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
     """On a target with 16-row windows a 15-token copy is verified whole past a
     block drafter's block of 5, and wrong copied tokens never change greedy
@@ -7146,3 +7223,241 @@ def test_local_sampled_depth_does_not_leak_to_the_next_greedy_request(monkeypatc
     model._omlx_mtp_depth_fixed = False
     model._omlx_mtp_depth = 3
     request(True, 3)
+
+
+def test_block_drafter_keeps_thinking_boundary_on_inert_windows(monkeypatch):
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    model = _drafted_counting_model(3, wrong_from=1)
+    model._omlx_prompt_drafts = True
+    draft = model._omlx_drafter
+    draft.kind = "dflash2"
+    budget = ThinkingBudgetProcessor([50], 12)
+    expected, _ = generate(
+        model, [[1, 2]], [24], processors=[[ThinkingBudgetProcessor([50], 12)]]
+    )
+    queued = []
+
+    def predraft(batch, state, captured, count, anchor):
+        assert budget.inert_for(state.drafts.shape[0] + 1)
+        queued.append(len(batch.tokens[0]))
+        return False
+
+    monkeypatch.setattr(draft, "predraft", predraft, raising=False)
+    actual, _ = generate(model, [[1, 2]], [24], processors=[[budget]])
+    assert queued and 50 in actual[0]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("wrong", [0, 1, None])
+def test_qwen4_verify_packet_preserves_budget_and_stop(monkeypatch, wrong):
+    from omlx.api.thinking import ThinkingBudgetProcessor
+
+    def response(policy):
+        monkeypatch.setattr(bg._q4, "source", policy)
+        model = _drafted_counting_model(4, wrong_from=wrong)
+        model._omlx_prompt_drafts = True
+        model._omlx_drafter.kind = "dflash2"
+        model._omlx_drafter.context_copy = True
+        return generate(
+            model,
+            [[1, 2]],
+            [30],
+            stop_tokens=[55],
+            processors=[[ThinkingBudgetProcessor([50], 12)]],
+        )[0]
+
+    expected = response("")
+    assert 50 in expected[0]
+    assert response("dflash2") == expected
+
+
+def test_qwen4_joint_acceptance_ignores_copy_and_clamped_results(monkeypatch):
+    clock = SimpleNamespace(perf_counter=lambda: next(intervals))
+    intervals = iter(i * 0.02 for i in range(400))
+    monkeypatch.setattr(bg._q4, "time", clock)
+    plan = bg._q4.Policy(7, "mtp", True)
+    for _ in range(90):
+        plan.observe(15, 15, True, False)
+        plan.observe(3, 0, False, True)
+    assert plan.heads["mtp"].tested == 0
+    for _ in range(64):
+        plan.observe(3, 2, False, False)
+    assert plan.active == "df"
+    for _ in range(64):
+        plan.observe(3, 0, False, False)
+    assert plan.heads["df"].tested == 64
+    assert plan.heads["mtp"].accepted == 128
+    assert plan.active == "mtp"
+
+
+@pytest.mark.parametrize("align", [0, 7])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_qwen4_joint_switch_keeps_only_committed_history(monkeypatch, align, sampled):
+    monkeypatch.setattr(bg._q4, "source", "dual")
+    model = _drafted_counting_model(3, wrong_from=1, adaptive=True)
+    model._omlx_prompt_drafts = True
+    model._omlx_mtp_commit_align = align
+    model._omlx_mtp_sample_limit = 3
+    model.mtp = nn.Identity()
+    draft = model._omlx_drafter
+    draft.native_partner = True
+    seen = []
+    original = bg._q4.Policy.observe
+
+    def force(plan, *args):
+        original(plan, *args)
+        plan.active = "df" if plan.total % 6 < 3 else "mtp"
+        seen.append(plan.active)
+
+    monkeypatch.setattr(bg._q4.Policy, "observe", force)
+    result, _ = generate(
+        model,
+        [[1, 2]],
+        [48],
+        processors=[[lambda tokens, logits: logits]],
+        samplers=[make_sampler(temp=0.7)] if sampled else None,
+    )
+    assert result[0] == list(range(3, 51))
+    assert set(seen) == {"mtp", "df"}
+    assert draft.jobs > 0
+    assert 48 <= draft.fed[0] <= 54
+
+
+def test_qwen4_switch_requires_measured_time_advantage():
+    plan = bg._q4.Policy(7, "df", True)
+    for _ in range(48):
+        plan.heads["mtp"].add(3, 3, 48.0, True)
+        plan.heads["df"].add(3, 1, 15.0, True)
+    plan.age = 64
+    plan.choose_head()
+    assert plan.active == "df"
+    for _ in range(48):
+        plan.heads["mtp"].add(3, 3, 21.0, True)
+    plan.choose_head()
+    assert plan.active == "mtp"
+    assert plan.wakeups[-1][-1] == "acceptance"
+
+
+def test_qwen4_block_confidence_stops_before_an_uncertain_tail():
+    plan = bg._q4.Policy(7, "df", False)
+    assert plan.predict([0.99] * 7) == 7
+    assert plan.predict([0.99, 0.99, 0.01, 0.99, 0.99, 0.99, 0.99]) == 2
+    plan.observe(2, 1, False, False)
+    assert plan.bins[9][0] < plan.bins[9][1]
+    assert plan.bins[0] == [0, 0]
+
+
+def test_budget_transition_discards_stale_acceptance_without_losing_committed_pairs(
+    monkeypatch,
+):
+    monkeypatch.setattr(bg._q4, "source", "dual")
+    plan = bg._q4.Policy(7, "mtp", True)
+    plan.heads["df"].add(4, 0, 22.0, True)
+    plan.heads["mtp"].add(4, 4, 23.0, True)
+    plan.pending = 3
+    plan.update_phase(True)
+    assert all(not head.window and not head.recent for head in plan.heads.values())
+    assert plan.pending == 3
+    assert plan.heads["mtp"].accepted == 4
+    for _ in range(63):
+        plan.observe(3, 2, False, False)
+        plan.update_phase(True)
+    assert plan.active == "mtp"
+    plan.observe(3, 2, False, False)
+    assert plan.active == "df"
+    assert plan.wakeups[-1][-1] == "phase"
+
+
+def test_poor_first_timing_does_not_lock_out_strong_full_blocks():
+    plan = bg._q4.Policy(7, "df", False)
+    recent = plan.heads["df"]
+    for _ in range(2):
+        recent.add(7, 7, 65.0, True)
+    picks = []
+    for _ in range(128):
+        depth = plan.predict([0.998] * 7)
+        picks.append(depth)
+        recent.add(depth, depth, 15.6 + 1.95 * depth, True)
+    assert picks[-1] == 7
+    assert plan.predict([0.97, 0.92, 0.05, 0.91, 0.9, 0.9, 0.9]) == 2
+
+
+@pytest.mark.parametrize("width", [24576, 32768])
+def test_draft_vocab_keeps_rank_order_and_refreshes_only_for_new_ids(width):
+    selection = bg._q4.DraftVocabulary(width)
+    recent = list(range(width - 9, width + 4))
+    prompt = [81001] * 200 + [110512, 110512, 190334] * 2700 + recent
+    ids = selection.extend(prompt)
+    assert len(ids) == len(set(ids)) == width
+    assert ids == sorted(ids)
+    assert set(prompt[-8192:]).issubset(ids)
+    assert set(range(248000, 248320)).issubset(ids)
+    assert set(range(26 * 4096, 27 * 4096)).issubset(ids)
+    assert selection.extend([81001, 9, 248210] * 12) is None
+    added = list(range(165400, 165408))
+    assert selection.extend(added[:7] * 2) is None
+    revised = selection.extend(added[-1:])
+    assert len(revised) == width
+    assert revised == sorted(set(revised))
+    assert set(added + recent).issubset(revised)
+    assert selection.extend([81001, added[0]]) is None
+
+
+def test_draft_vocab_is_request_local_and_drops_expired_high_rows():
+    first = bg._q4.DraftVocabulary(24576)
+    second = bg._q4.DraftVocabulary(24576)
+    assert 181333 in first.extend([181333])
+    assert 181333 not in second.extend([])
+    refreshed = first.extend([3] * 8192 + list(range(115040, 115048)))
+    assert 181333 not in refreshed and 115047 in refreshed
+
+
+def test_adaptive_single_head_keeps_only_confirmed_rows_across_rejections(monkeypatch):
+    monkeypatch.setattr(bg._q4, "source", "mtp")
+
+    class Target(CountingModel):
+        _omlx_mtp_head_cache_only = True
+
+        def make_mtp_cache(self):
+            return [KVCache()]
+
+    class Proposal(nn.Module):
+        _omlx_last_draft = True
+
+        def __call__(self, hidden, tokens, embed_tokens, cache, *, last_draft=False):
+            values = tokens[:, None, :, None].astype(mx.float32)
+            cache[0].update_and_fetch(values, values)
+            choice = (tokens + 1 + (tokens % 7 == 5).astype(tokens.dtype)) % 64
+            strength = mx.where(tokens % 5 == 4, 0.1, 24.0)
+            logits = (mx.arange(64) == choice[..., None]) * strength[..., None]
+            return logits[:, -1:].astype(mx.bfloat16), hidden[:, -1:]
+
+    def selected(ids):
+        basis = (ids[:, None] == mx.arange(64)).astype(mx.bfloat16)
+        return mx.quantize(basis, group_size=64, bits=6)
+
+    model = Target()
+    model.model.embed_tokens = None
+    model._omlx_prompt_drafts = model._omlx_mtp_head_prenorm = True
+    model._omlx_mtp_depth = 4
+    model.mtp = Proposal()
+    model.lm_head = SimpleNamespace(
+        output_dims=248320, group_size=64, bits=6, quantized_rows=selected
+    )
+    snapshots = []
+    original = bg._chain_next_drafts
+
+    def checked(batch, state, hidden, committed, history, *args, **kwargs):
+        original(batch, state, hidden, committed, history, *args, **kwargs)
+        cache = state.mtp_cache[0]
+        snapshots.append(cache.keys[0, 0, :state.hist_offset, 0].tolist())
+
+    monkeypatch.setattr(bg, "_chain_next_drafts", checked)
+    result, _ = generate(model, [[1, 2]], [38])
+    assert result[0] == list(range(3, 41))
+    assert len(snapshots[-1]) >= 34
+    for ids in snapshots:
+        assert ids == list(range(4, 4 + len(ids)))
+    assert any(shape[1] == 1 for shape, confirmed in model.calls if confirmed == 1)
+    assert any(shape[1] > 2 for shape, confirmed in model.calls if confirmed == 1)

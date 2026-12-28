@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import threading
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -141,3 +142,96 @@ def test_fp16_bank_builds_once_and_reports_loaded_procedures(monkeypatch):
     assert built == [(0, 0, 2)]
     assert owner._omlx_ane_resident_program_count == 1
     assert owner._omlx_qwen4_ane_layout["loaded"] == [2, 0, 0, 0]
+
+
+def test_prefill_compiles_private_weights_off_the_mlx_owner(monkeypatch):
+    owner = threading.get_ident()
+    built, seen = [], []
+
+    class Backend:
+        _omlx_ane_resident_program_count = 0
+        _omlx_qwen4_ane_layout = {"loaded": [0, 0, 0, 0]}
+
+    model = Backend()
+    banks = [
+        qwen4_ane_prefill._Bank([model], kind, 2048, model)
+        for kind in ("vz", "out", "shared")
+    ]
+
+    class Builder:
+        def __init__(self, kind):
+            built.append((kind, threading.get_ident()))
+            self.kind = kind
+
+        def compile(self, device, start, end):
+            seen.append((self.kind, threading.get_ident()))
+            return [(self.kind, device, start, end)]
+
+    monkeypatch.setattr(qwen4_ane_prefill._Bank, "builder", lambda bank: Builder(bank.kind))
+    context = qwen4_ane_prefill._PrefillPreparation(512, 2048, 16, banks)
+    with context.start(mx.zeros((1, 128, 2), mx.bfloat16)) as split:
+        assert split is None
+    assert not built
+    with context.start(mx.zeros((1, 800, 2), mx.bfloat16)) as split:
+        assert split == 16
+        assert banks[0].program(0) == ("vz", 0, 0, 1)
+        assert banks[2].program(0) == ("shared", 0, 0, 1)
+    assert model._omlx_qwen4_ane_layout["loaded"] == [1, 1, 0, 0]
+    with context.start(mx.zeros((1, 1347, 2), mx.bfloat16)):
+        assert banks[1].program(0) == ("out", 0, 0, 1)
+    with context.start(mx.zeros((1, 1347, 2), mx.bfloat16)) as split:
+        assert split is None
+    assert model._omlx_ane_resident_program_count == 3
+    assert [kind for kind, _ in built] == ["vz", "shared", "out"]
+    assert all(worker == owner for _, worker in built)
+    assert len(seen) == 3 and all(worker != owner for _, worker in seen)
+    assert all(bank.pending is None for bank in banks)
+
+
+def test_prefill_compile_error_does_not_publish_or_leave_pending_jobs(monkeypatch):
+    class Backend:
+        _omlx_ane_resident_program_count = 0
+        _omlx_qwen4_ane_layout = {"loaded": [0, 0, 0, 0]}
+
+    class FailingBuilder:
+        def compile(self, *args):
+            raise ValueError("compile error")
+
+    model = Backend()
+    bank = qwen4_ane_prefill._Bank([model], "vz", 2048, model)
+    monkeypatch.setattr(bank, "builder", FailingBuilder)
+    context = qwen4_ane_prefill._PrefillPreparation(512, 2048, 16, [bank])
+    with (
+        pytest.raises(ValueError, match="compile error"),
+        context.start(mx.zeros((1, 800, 2), mx.float16)),
+    ):
+        bank.program(0)
+    assert bank.pending is None and bank.programs is None
+    assert model._omlx_ane_resident_program_count == 0
+
+
+def test_ane_preparation_skips_short_or_dense_query_blocks(monkeypatch):
+    class Owner:
+        _omlx_ane_resident_program_count = 0
+        _omlx_qwen4_ane_layout = {"loaded": [0, 0, 0, 0]}
+
+    class Attention:
+        def _gathered_text_prefill_eligible(self, hidden, mask, cache, positions, rotation, verify):
+            return cache + hidden.shape[1] > 2048
+
+    class Builder:
+        def compile(self, device, start, end):
+            return ["query"]
+
+    owner = Owner()
+    bank = qwen4_ane_prefill._Bank([owner], "query", 2048, owner)
+    monkeypatch.setattr(bank, "builder", Builder)
+    context = qwen4_ane_prefill._PrefillPreparation(512, 2048, 16, [bank])
+    for rows, offset in ((1347, 0), (1023, 4000)):
+        with context.start(mx.zeros((1, rows, 2), mx.bfloat16), Attention(), cache=offset) as split:
+            assert split is None and bank.pending is None
+    with context.start(mx.zeros((1, 1347, 2), mx.bfloat16), Attention(), cache=2000) as split:
+        assert split == 16
+        assert bank.pending is not None
+        assert bank.program(0) == "query"
+    assert owner._omlx_qwen4_ane_layout["loaded"] == [0, 0, 0, 1]

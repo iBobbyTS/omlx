@@ -182,7 +182,7 @@ _second = mx.fast.metal_kernel(
 def partitions(past: int, rows: int) -> int | None:
     """Use a single MLX partition count only within one launch range."""
     end = past + rows
-    if not 2 <= rows <= 16 or past < 2051:
+    if not 1 <= rows <= 16 or past < 2051:
         return None
     for start, stop, width in (
         (2051, 8192, 128),
@@ -220,6 +220,17 @@ def select_blocks(queries, pooled, past):
         output_shapes=[(rows, 512)],
         output_dtypes=[mx.uint32],
     )[0]
+
+
+def expanded_mask(queries, pooled, past, parts):
+    """Unpack a common selection when rows straddle two SDPA launch ranges."""
+    end = past + queries.shape[2]
+    words = packed_mask(queries, pooled, past, parts)
+    ids = mx.arange(end, dtype=mx.uint32)
+    bits = words[:, (ids % parts) // 4, ids // parts // 32]
+    selected = (bits >> (ids // parts % 32)) & 1
+    ends = past + 1 + mx.arange(queries.shape[2], dtype=mx.uint32)
+    return (selected.astype(mx.bool_) & (ids[None] < ends[:, None]))[None, None]
 
 
 def packed_mask(queries, pooled, past, parts):

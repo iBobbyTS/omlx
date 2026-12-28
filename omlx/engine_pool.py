@@ -97,6 +97,7 @@ from .patches.inkling2.dspark import (
     load_inkling2_dspark_drafter,
 )
 from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
+from .patches import qwen4_speculation
 from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
@@ -4688,6 +4689,11 @@ class EnginePool:
             # Batched DFlash: load the block drafter and attach it to the
             # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
             drafter_id = dflash_draft_for(model_settings, entry.model_path)
+            joint = qwen4_speculation.source == "dual" and entry.config_model_type == "qwen4_moe"
+            if joint:
+                if not model_settings.mtp_enabled or not model_settings.dflash_draft_model:
+                    raise ValueError("Dual draft requires both native and block weights")
+                drafter_id = model_settings.dflash_draft_model
             if (
                 drafter_id
                 and not transformers
@@ -4726,12 +4732,20 @@ class EnginePool:
                         get_mlx_executor(), _load_dflash_sync
                     )
                 except Exception as e:
+                    if joint:
+                        raise
                     logger.warning(
                         f"DFlash drafter load raised for {model_id} "
                         f"(drafter={drafter_id}): {e} -- toggle ignored"
                     )
                     drafter = None
                 if drafter is not None:
+                    if joint:
+                        lang = engine.vlm_model.language_model
+                        if drafter.kind != "dflash2" or lang.get_mtp_module() is None:
+                            raise ValueError("Missing Qwen4 draft head")
+                        drafter.native_partner = True
+                        logger.info("Qwen4 dual heads resident, common target with native MTP and DFlash2")
                     engine.set_dflash_drafter(drafter)
 
             # MiniMax M3.1 bundles its DSpark draft in dspark/; Lightning MTP

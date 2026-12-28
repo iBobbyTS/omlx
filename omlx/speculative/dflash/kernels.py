@@ -116,6 +116,7 @@ _SELECT_SOURCE = """
             float q = -INFINITY;
             if (temp <= 0.0f) {
                 pick = simd_min((live && s == m) ? int(lane) : C);
+                q = 1.0f / simd_sum(live ? exp(s - m) : 0.0f);
             } else {
                 float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
                 if (!live)
@@ -186,3 +187,43 @@ def select_kernel():
             source=_SELECT_SOURCE,
         )
     return _SELECT_KERNEL
+
+_POSITION_MASK = """
+    uint e = thread_position_in_grid.x;
+    uint capacity = prior_shape[1];
+    uint cols = capacity + P;
+    uint q = e / cols;
+    uint i = e - q * cols;
+    if (i >= capacity) {
+        int key = int(i - capacity);
+        valid[e] = key <= int(q) && key >= int(q) - S;
+        return;
+    }
+    int start = base[0] % int(capacity);
+    int dif = int(i) - start;
+    dif += dif < 0 ? int(capacity) : 0;
+    int pos = dif < added[0] ? base[0] + dif : prior[i];
+    if (q == 0) updated[i] = pos;
+    valid[e] = pos >= 0 && pos >= total[0] + int(q) - S && pos < total[0];
+"""
+_POSITION_KERNEL = None
+
+
+def ring_positions(old, base, inserted, total, slots, block):
+    global _POSITION_KERNEL
+    if _POSITION_KERNEL is None:
+        _POSITION_KERNEL = mx.fast.metal_kernel(
+            name="qwen4_causal_proposal_mask",
+            input_names=["prior", "base", "added", "total"],
+            output_names=["updated", "valid"],
+            source=_POSITION_MASK,
+        )
+    size = old.shape[1]
+    return _POSITION_KERNEL(
+        inputs=[old, base, mx.array([inserted], dtype=mx.int32), total],
+        template=[("P", block), ("S", slots)],
+        grid=(block * (size + block), 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[old.shape, (1, 1, block, size + block)],
+        output_dtypes=[mx.int32, mx.bool_],
+    )

@@ -134,6 +134,8 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    confidence=None,
+    proposal_ids=None,
 ) -> list[tuple]:
     """``select_sampled`` in one launch with sparse q over the candidates."""
     batch, length, vocab = logits.shape
@@ -142,6 +144,8 @@ def select_fused(
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if proposal_ids is not None:
+        candidates = mx.take(proposal_ids, candidates)
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
@@ -179,6 +183,8 @@ def select_fused(
         output_shapes=[(batch, length), (batch, length, selector.top_k)],
         output_dtypes=[mx.int32, mx.float32],
     )
+    if confidence is not None:
+        confidence.append(logq[0, :, 0])
     return [
         (
             tokens[index : index + 1],

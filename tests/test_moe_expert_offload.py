@@ -1791,7 +1791,8 @@ def test_stacked_native_reads_preserve_slices_and_reject_aliasing(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [None, "read", "processor", "layout"])
-def test_qwen4_prefetch_publishes_complete_fused_tables(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("external", [False, True])
+def test_qwen4_prefetch_publishes_complete_fused_tables(tmp_path, monkeypatch, failure, external):
     experts = [VLMSwitchGLU(D, INTER, E) for _ in range(2)]
     for glu in experts:
         glu.set_dtype(mx.bfloat16)
@@ -1800,10 +1801,14 @@ def test_qwen4_prefetch_publishes_complete_fused_tables(tmp_path, monkeypatch, f
     model = nn.Module()
     model.language_model = nn.Module()
     model.language_model.model = _MiniMoE(experts[:1])
-    model.mtp = _MiniMoE(experts[1:])
+    if external:
+        experts = experts[:1]
+    else:
+        model.mtp = _MiniMoE(experts[1:])
+    roots = ["language_model.model"] if external else ["language_model.model", "mtp"]
     tensors = dict(tree_flatten(model.parameters()))
     if failure == "layout":
-        tensors.pop("mtp.layers.0.experts.switch_glu.up_proj.biases")
+        tensors.pop(f"{roots[-1]}.layers.0.experts.switch_glu.up_proj.biases")
     _save_checkpoint(tmp_path, tensors)
     for glu in experts:
         for projection in (glu.gate_proj, glu.up_proj, glu.down_proj):
@@ -1833,14 +1838,14 @@ def test_qwen4_prefetch_publishes_complete_fused_tables(tmp_path, monkeypatch, f
                 assert active is True
                 if failure == "processor":
                     raise OSError("processor failed")
-        assert len(reads) == 2 and owner not in reads
+        assert len(reads) == len(roots) and owner not in reads
         assert all("gate_up_proj" not in m for m in experts)
         assert all(not mx.any(m.down_proj.weight).item() for m in experts)
         return
     with prefetch_resident_experts(model, tmp_path):
         assert all("gate_up_proj" not in m for m in experts)
-    assert len(reads) == 2 and owner not in reads
-    for root, glu in zip(("language_model.model", "mtp"), experts, strict=True):
+    assert len(reads) == len(roots) and owner not in reads
+    for root, glu in zip(roots, experts, strict=True):
         prefix = f"{root}.layers.0.experts.switch_glu"
         for name, value in _glu_tensors(glu, prefix).items():
             assert mx.array_equal(value, tensors[name]).item()

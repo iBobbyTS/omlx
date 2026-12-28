@@ -11,6 +11,7 @@ import time
 import weakref
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -120,6 +121,12 @@ class Qwen4ExpMTPRuntime:
 
     enabled: bool = False
     checkpoint_prefix: str | None = None
+    block_draft: bool = False
+
+    @property
+    def target_verify(self) -> bool:
+        """Use the same one-row target arithmetic for either drafter."""
+        return self.enabled or self.block_draft
 
 
 _MTP_RUNTIME = Qwen4ExpMTPRuntime()
@@ -139,6 +146,7 @@ def configure_mtp_runtime(
     model_path: str | Path,
     *,
     enabled: bool,
+    block_draft: bool = False,
 ) -> Qwen4ExpMTPRuntime:
     """Detect and bind an embedded Qwen4 Lightning MTP checkpoint head."""
     global _MTP_RUNTIME
@@ -152,6 +160,7 @@ def configure_mtp_runtime(
     _MTP_RUNTIME = Qwen4ExpMTPRuntime(
         enabled=bool(enabled and checkpoint_prefix),
         checkpoint_prefix=checkpoint_prefix,
+        block_draft=block_draft,
     )
     return _MTP_RUNTIME
 
@@ -1479,6 +1488,7 @@ _GATHERED_BATCH_DISABLED = False
 _GATHERED_BATCH_MAX_QUERY = 16
 # Set while a Lightning MTP one-row window runs the serial decode step: a verify
 # forward never feeds prompt priming.
+_CAPTURE_HEAD_RESIDUAL = ContextVar("qwen4_capture_head_residual", default=False)
 _MTP_ONE_ROW_STEP: ContextVar[bool] = ContextVar(
     "omlx_qwen4_mtp_one_row_step", default=False
 )
@@ -2194,8 +2204,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         x: mx.array,
         cache: QSAKVCache,
         position_ids: Optional[mx.array] = None,
+        *,
+        last_draft=False,
     ) -> mx.array:
-        """Append one token and attend only to QSA-selected cached K/V rows."""
+        """Append the committed rows, using just the final attention query."""
 
         batch, length, _ = x.shape
         past_len = cache.offset
@@ -2211,7 +2223,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.dtype == cache._index_keys.dtype == mx.bfloat16
             and is_m4_max()
         )
-        fused = direct and self._fused_projections_ready(x, position_ids)
+        fused = not last_draft and direct and self._fused_projections_ready(x, position_ids)
         if fused:
             q_out, projected, v_out, queries, new_keys, text_position_ids = self._fused_prologue(
                 x, past_len, position_ids
@@ -2233,10 +2245,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             batch, length, self.indexer.n_heads + self.indexer.kv_heads, self.indexer.head_dim
         )
         index_queries = self.indexer.q_layernorm(
-            projected[:, :, : self.indexer.n_heads]
+            projected[:, -1:, : self.indexer.n_heads]
         ).transpose(0, 2, 1, 3)
         raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
         cache.update_indexer(raw_index_keys, text_position_ids)
+        if last_draft:
+            queries = queries[:, :, -1:]
+            text_position_ids = text_position_ids[..., -1:]
+            gate = gate[:, -1:]
+            past_len += length - 1
+            length = 1
         pooled_index_keys = cache.pooled_indexer_keys(
             self.indexer.compress_ratio,
             self.indexer.k_layernorm,
@@ -2390,6 +2408,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         output = output.reshape(batch, length, -1)
         return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
+    def _partition_layout(self):
+        indexer = self.indexer
+        return (
+            is_m4_max()
+            and self.num_attention_heads == 16
+            and self.num_key_value_heads == 2
+            and self.head_dim == 256
+            and indexer.n_heads == 4
+            and indexer.head_dim == 128
+            and indexer.block_topk == 512
+            and indexer.compress_ratio == 4
+        )
+
     def _row_exact_masked_verify_eligible(
         self,
         x: mx.array,
@@ -2398,23 +2429,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Multi-row row-exact verify windows whose serial decode steps all take
-        the masked QSA arm (``_masked_decode``): past the block budget from the
-        first row on, positions the gathered arms above do not take. One-row
-        windows keep the path below, which already selects with the decode
-        kernel and runs MLX's SDPA (same bits, faster below ~16K keys)."""
-
-        if not (target_verify and _row_exact_verify_armed()):
+        """Use the high-throughput target's block scoring even at depth zero."""
+        singleton = _MTP_ONE_ROW_STEP.get()
+        if not ((target_verify or singleton) and _row_exact_verify_armed()):
             return False
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
             x.ndim == 3
             and x.shape[0] == 1
-            and x.shape[1] > 1
+            and (x.shape[1] > 1 or singleton)
             and causal_mask
             and type(cache) is QSAKVCache
             and isinstance(cache.offset, int)
             and position_embeddings is None
+        ):
+            return False
+        if singleton and not (
+            x.dtype == mx.bfloat16
+            and self._partition_layout()
+            and qsa_partition.partitions(cache.offset, 1) is not None
         ):
             return False
         index_keys = cache.index_keys
@@ -2497,34 +2530,35 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             gate = mx.sigmoid(gate)
 
         parts = qsa_partition.partitions(past_len, length)
-        if (
-            parts is not None
-            and is_m4_max()
-            and self.num_attention_heads == 16
-            and self.num_key_value_heads == 2
-            and self.head_dim == 256
-            and indexer.n_heads == 4
-            and indexer.head_dim == 128
-            and indexer.block_topk == 512
-            and indexer.compress_ratio == 4
+        packed = (
+            self._partition_layout()
             and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
             and pooled.dtype == index_queries.dtype == mx.bfloat16
-        ):
+        )
+        if parts is not None and packed:
             mask = qsa_partition.packed_mask(index_queries, pooled, past_len, parts)
             output = qsa_partition.attend(queries, keys, values, mask, self.scale, parts)
             output = output.transpose(0, 2, 1, 3)
         else:
-            pooled_keys = mx.expand_dims(pooled, axis=1).astype(mx.float32)
+            # The two sides of an SDPA partition boundary must still use
+            # the same FP32 score order as adjacent verification windows.
+            last = qsa_partition.partitions(past_len + length - 1, 1) if packed else None
+            expanded = None
+            if last is not None:
+                expanded = qsa_partition.expanded_mask(index_queries, pooled, past_len, last)
+            else:
+                pooled_keys = mx.expand_dims(pooled, axis=1).astype(mx.float32)
             outputs = []
             for row in range(length):
                 key_tokens = past_len + row + 1
-                blocks = key_tokens // indexer.compress_ratio
-                # A contiguous one-row FP32 query, as the serial step builds it: a
-                # strided row view takes another matmul kernel (other FP32 sums).
-                scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
-                    :, :, :blocks
-                ].transpose(0, 1, 3, 2)
-                row_mask = indexer.aligned_row_mask(scores, key_tokens)
+                if expanded is not None:
+                    row_mask = expanded[:, :, row : row + 1, :key_tokens]
+                else:
+                    blocks = key_tokens // indexer.compress_ratio
+                    scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
+                        :, :, :blocks
+                    ].transpose(0, 1, 3, 2)
+                    row_mask = indexer.aligned_row_mask(scores, key_tokens)
                 row_queries = queries[:, :, row : row + 1]
                 row_keys = keys[..., :key_tokens, :]
                 row_values = values[..., :key_tokens, :]
@@ -2785,7 +2819,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if self._row_exact_masked_verify_eligible(
             x, mask, cache, position_embeddings, target_verify
         ):
-            cache._omlx_last_prefill_gathered = False
+            if x.shape[1] > 1:
+                cache._omlx_last_prefill_gathered = False
             return self._row_exact_masked_verify(x, cache, position_ids)
 
         paddings = self._gathered_batch_paddings(
@@ -3213,7 +3248,7 @@ class Qwen4ExpGatedResidual(nn.Module):
             and hyper_input.ndim == 3
             and hyper_input.shape[:2] == (1, 1)
             and hyper_input.dtype == self.hc_norm.weight.dtype
-            and not get_mtp_runtime().enabled
+            and not get_mtp_runtime().target_verify
         ):
             return compiled_forward(hyper_input)
         return self._forward(hyper_input, target_verify=target_verify)
@@ -3226,7 +3261,7 @@ class Qwen4ExpGatedResidual(nn.Module):
             and not target_verify
             and hyper_input.shape == (1, 1, self.hc_count * self.hidden_size)
             and hyper_input.dtype == self.hc_norm.weight.dtype
-            and not get_mtp_runtime().enabled
+            and not get_mtp_runtime().target_verify
         ):
             from .hc_projection import hybrid_projection
 
@@ -4800,6 +4835,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         """Start a read without advancing the cache until the PLE layer consumes it."""
         previous = self._previous_context(input_ids, cache)
         history = mx.concatenate([previous, input_ids.astype(mx.int64)], axis=-1)
+        if input_ids.shape[1] > 8:
+            left = self.ngram_embedding.read_cpu(history[:, : self.context_len + 8])
+            right = self.ngram_embedding.read_cpu(history[:, 8:])
+            packed = tuple(mx.concatenate(pair, axis=0) for pair in zip(left, right, strict=True))
+            return history, packed
         return history, self.ngram_embedding.read_cpu(history)
 
     def __call__(self, input_ids: mx.array, cache: ArraysCache | None, prepared=None):
@@ -5056,7 +5096,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         target_verify: bool = False,
         write=None,
         defer_write: bool = False,
+        attention_sink=None,
         prepared=None,
+        last_draft=False,
     ):
         """``write`` is the previous layer's pending (branch, gate) residual
         write onto ``hidden_states``. ``defer_write`` returns this layer's own
@@ -5082,12 +5124,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
             write=write,
         )
+        if attention_sink is not None:
+            attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
             branch = (
                 _VERIFIER._gated_delta(linear_attn, mixed, mask, cache)
                 if target_verify
                 else linear_attn(mixed, mask=mask, cache=cache)
+            )
+        elif (
+            last_draft
+            and self["self_attn"]._draft_blocks
+            and self["self_attn"]._gathered_text_decode_eligible(
+                mixed[:, -1:], mask, cache, position_ids[:, -1:], None, False
+            )
+        ):
+            branch = self["self_attn"]._gathered_text_decode(
+                mixed, cache, position_ids, last_draft=True
             )
         else:
             branch = self["self_attn"](
@@ -5097,6 +5151,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 position_ids=position_ids,
                 target_verify=target_verify,
             )
+        if last_draft:
+            # All rows entered K/V and the index. Only the final row of the
+            # one-layer head seeds the next draft, so no earlier MLP is read.
+            branch = branch[:, -1:]
+            hyper_input = hyper_input[:, -1:]
+            injection_weights = injection_weights[:, -1:]
         mixed, hyper_input, injection_weights = self["mlp_hyper_connection"](
             hyper_input,
             target_verify=target_verify,
@@ -5158,6 +5218,12 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
+        # Draft layer ids name layer outputs. On Qwen4 MoE the trained feature
+        # is the next layer's mixed attention input, after its optional PLE.
+        draft_capture = False
+        if capture and self.args.model_type == "qwen4_moe_text":
+            owner = getattr(self, "_omlx_mtp_prime_host", None)
+            draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
@@ -5175,12 +5241,19 @@ class Qwen4ExpModel(nn.Module):
             ple_index is not None
             and inputs is not None
             and inputs.shape[0] == 1
-            and 1 <= inputs.shape[1] <= 8
+            and 1 <= inputs.shape[1] <= (16 if target_verify else 8)
         ):
             embedding = self.layers[ple_index].ple.ple_embedding
             prepared = embedding.prepare_rows(inputs, cache[ple_index])
         write = None
-        with offload_check_scope(prefill=not target_verify):
+        banks = getattr(self, "_omlx_prefill_banks", None) if not target_verify else None
+        preparation = (
+            banks.start(
+                hidden_states, self.layers[self.fa_idx].self_attn, fa_mask,
+                cache[self.fa_idx], position_ids
+            ) if banks is not None else nullcontext()
+        )
+        with offload_check_scope(prefill=not target_verify), preparation as boundary:
             for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(
@@ -5193,16 +5266,17 @@ class Qwen4ExpModel(nn.Module):
                     target_verify=target_verify,
                     write=write,
                     defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
                     prepared=prepared,
                 )
                 if defer_write:
                     hidden_states, write = hidden_states[0], hidden_states[1:]
-                if eager and (
+                if index + 1 == boundary or (eager and (
                     index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-                ):
+                )):
                     offload_check_resolve()
                     mx.async_eval(hidden_states, *(write or ()))
-                if hidden_sink is not None and index in capture:
+                if hidden_sink is not None and not draft_capture and index in capture:
                     if write is None:
                         mixed = self.hyper_connection_mixer(
                             hidden_states, target_verify=target_verify
@@ -5235,7 +5309,7 @@ class Qwen4ExpModel(nn.Module):
                         cache,
                     )
 
-        if hidden_sink is not None and capture_layer_ids == []:
+        if hidden_sink is not None and (capture_layer_ids == [] or _CAPTURE_HEAD_RESIDUAL.get()):
             # Lightning MTP consumes all residual streams before the final
             # mixer. Ordinary layer captures retain their mixed representation.
             hidden_sink.append(hidden_states)
@@ -5244,11 +5318,19 @@ class Qwen4ExpModel(nn.Module):
             mixed = self.hyper_connection_mixer(
                 hidden_states, target_verify=target_verify
             )
+        if (
+            draft_capture
+            and len(self.layers) - 1 in capture
+            and hidden_sink is not None
+        ):
+            hidden_sink.append(mixed)
         return mixed
 
 
 class Qwen4ExpMTPModule(nn.Module):
     """Embedded one-layer draft head for Qwen4 Lightning MTP."""
+
+    _omlx_last_draft = True
 
     def __init__(self, args: TextConfig):
         super().__init__()
@@ -5333,6 +5415,8 @@ class Qwen4ExpMTPModule(nn.Module):
         next_token_ids: mx.array,
         embed_tokens,
         cache=None,
+        *,
+        last_draft=False,
     ) -> tuple[mx.array, mx.array]:
         hidden_states = self.fuse_inputs(
             embed_tokens(next_token_ids),
@@ -5365,6 +5449,7 @@ class Qwen4ExpMTPModule(nn.Module):
                 position_ids=position_ids,
                 write=write,
                 defer_write=defer_write,
+                last_draft=last_draft,
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
@@ -5438,12 +5523,24 @@ class LanguageModel(Qwen3_5LanguageModel):
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
         return_hidden = bool(kwargs.get("return_hidden", False))
         mtp_capture = return_hidden and kwargs.get("capture_layer_ids") is None
-        if mtp_capture:
+        drafter = getattr(self, "_omlx_drafter", None)
+        scope = getattr(drafter, "scope_uids", None)
+        observe = (
+            scope
+            and not return_hidden
+            and kwargs.get("capture_layer_ids") is None
+            and inputs is not None
+            and tuple(inputs.shape) == (len(scope), 1)
+        )
+        if observe:
+            kwargs["capture_layer_ids"] = list(drafter.target_layer_ids)
+        elif mtp_capture:
             kwargs["capture_layer_ids"] = []
+        verify = return_hidden and (mtp_capture or drafter is not None)
         # One-row windows (the activation step, depth-0 cycles) have no draft to
         # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
-            mtp_capture
+            verify
             and inputs_embeds is None
             and tuple(inputs.shape) == (1, 1)
             and cache is not None
@@ -5451,12 +5548,19 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         transaction = (
             start_speculative_cache(cache or [], inputs.shape[1])
-            if mtp_capture and not one_row_step
+            if verify and not one_row_step
             else None
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
+        joint = return_hidden and not mtp_capture and getattr(drafter, "native_partner", False)
+        capture = _CAPTURE_HEAD_RESIDUAL.set(True) if joint else None
         try:
             output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
+            if observe:
+                drafter.observe(scope, output.hidden_states)
+            if joint:
+                # mlx-vlm appends the mixed output after the raw head residual.
+                output.hidden_states.pop()
             if mtp_capture and output.hidden_states:
                 output.hidden_states = [output.hidden_states[0]]
             output.gdn_states = transaction
@@ -5464,8 +5568,11 @@ class LanguageModel(Qwen3_5LanguageModel):
         except BaseException:
             if transaction is not None:
                 transaction.abort()
+                self._discard_ple_snapshots(cache or [])
             raise
         finally:
+            if capture is not None:
+                _CAPTURE_HEAD_RESIDUAL.reset(capture)
             if step is not None:
                 _MTP_ONE_ROW_STEP.reset(step)
 

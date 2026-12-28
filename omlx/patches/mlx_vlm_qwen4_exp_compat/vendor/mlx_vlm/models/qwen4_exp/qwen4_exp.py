@@ -332,11 +332,11 @@ class Model(Qwen3_5Model):
 
     def load_weights(self, weights, strict=True):
         result = super().load_weights(weights, strict=strict)
-        mtp_enabled = get_mtp_runtime().enabled
-        hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)
+        target_verify = get_mtp_runtime().target_verify
+        hybrid = 0 if target_verify else fuse_hyper_connection_projections(self)
         fused_ple = fuse_resident_ple_embeddings(self)
         compiled = compile_hyper_connections(self)
-        if mtp_enabled:
+        if target_verify:
             logger.info(
                 "Skipped Qwen4-Exp exact hybrid projections while "
                 "Lightning MTP target verification is enabled"

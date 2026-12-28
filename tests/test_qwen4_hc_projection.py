@@ -128,7 +128,8 @@ def test_qwen4_exact_hybrid_raw_and_full_outputs_are_bit_exact(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_qwen4_exact_hybrid_fallbacks_never_enter_native(monkeypatch):
+@pytest.mark.parametrize("external", [False, True])
+def test_qwen4_exact_hybrid_fallbacks_never_enter_native(monkeypatch, external):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp import hc_fused, hc_projection, language
 
@@ -153,7 +154,7 @@ def test_qwen4_exact_hybrid_fallbacks_never_enter_native(monkeypatch):
     monkeypatch.setattr(
         language,
         "_MTP_RUNTIME",
-        language.Qwen4ExpMTPRuntime(enabled=True),
+        language.Qwen4ExpMTPRuntime(enabled=not external, block_draft=external),
     )
     mtp_output = module(mx.zeros((1, 1, 10240), dtype=mx.bfloat16))
     mx.eval(*mtp_output)

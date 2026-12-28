@@ -475,7 +475,7 @@ def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, capl
     monkeypatch.setattr(
         model_module,
         "get_mtp_runtime",
-        MagicMock(return_value=SimpleNamespace(enabled=False)),
+        MagicMock(return_value=qwen4_language.Qwen4ExpMTPRuntime()),
     )
     caplog.set_level("INFO", logger=model_module.__name__)
 
@@ -494,8 +494,9 @@ def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, capl
     assert "Fused 1 resident Qwen4-Exp PLE table" in caplog.text
 
 
+@pytest.mark.parametrize("external", [True, False])
 def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
-    monkeypatch, caplog
+    monkeypatch, caplog, external
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
@@ -515,7 +516,7 @@ def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
     monkeypatch.setattr(
         model_module,
         "get_mtp_runtime",
-        MagicMock(return_value=SimpleNamespace(enabled=True)),
+        MagicMock(return_value=qwen4_language.Qwen4ExpMTPRuntime(enabled=not external, block_draft=external)),
     )
     caplog.set_level("INFO", logger=model_module.__name__)
 
@@ -1486,6 +1487,46 @@ def _cache_arrays(cache):
         items = state if isinstance(state, (list, tuple)) else [state]
         arrays.extend(item for item in items if isinstance(item, mx.array))
     return arrays
+
+
+def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
+    config = _tiny_config()
+    config.text_config.model_type = "qwen4_moe_text"
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    draft = SimpleNamespace(
+        target_layer_ids=[0],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    model._omlx_drafter = draft
+    real = qwen4_language.Qwen4ExpAttention.__call__
+    inputs = []
+
+    def record(self, x, *args, **kwargs):
+        inputs.append(x)
+        return real(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpAttention, "__call__", record)
+    cache, replay = model.make_cache(), model.make_cache()
+    prefix = mx.array([[2, 3, 4]])
+    prefill = model(prefix, cache=cache, capture_layer_ids=[0])
+    assert mx.array_equal(prefill.hidden_states[0], inputs[-1]).item()
+    model(prefix, cache=replay)
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0], return_hidden=True
+    )
+    assert mx.array_equal(verified.hidden_states[0], inputs[-1]).item()
+    model.rollback_speculative_cache(
+        cache, verified.gdn_states, accepted=0, block_size=2
+    )
+    model(mx.array([[5]]), cache=replay)
+    expected = model(mx.array([[7]]), cache=replay)
+    got = model(mx.array([[7]]), cache=cache)
+    assert mx.allclose(got.logits, expected.logits, rtol=1e-3, atol=1e-3).item()
+    uids, hidden = seen[-1]
+    assert uids == (7,)
+    assert mx.array_equal(hidden[0], inputs[-1]).item()
 
 
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
@@ -2747,3 +2788,71 @@ def test_qwen4_mapped_input_rows_keep_original_affine_bits_and_token_order(tmp_p
         reader.close()
     with pytest.raises(RuntimeError, match="closed"):
         words(ids)
+
+
+def test_joint_qwen4_capture_keeps_raw_residual_and_draft_features():
+    config = _tiny_config()
+    config.text_config.model_type = "qwen4_moe_text"
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model._omlx_drafter = SimpleNamespace(native_partner=True)
+    for length in (1, 3):
+        tokens = mx.array([[7, 9, 4][:length]])
+        a = model(tokens, cache=model.make_cache(), return_hidden=True)
+        b = model(
+            tokens, cache=model.make_cache(), return_hidden=True, capture_layer_ids=[0]
+        )
+        assert len(b.hidden_states) == 2
+        assert b.hidden_states[0].shape == (1, length, 32)
+        assert b.hidden_states[1].shape == (1, length, 64)
+        assert mx.array_equal(a.hidden_states[0], b.hidden_states[1]).item()
+        assert mx.array_equal(a.logits, b.logits).item()
+        prefill = model(tokens, cache=model.make_cache(), capture_layer_ids=[0])
+        assert len(prefill.hidden_states) == 1
+
+
+@pytest.mark.parametrize("width", [8, 9, 15, 16])
+def test_qwen4_long_verify_ple_preserves_split_history(width):
+    seen = []
+
+    def read(history):
+        seen.append(history[0].tolist())
+        assert 3 <= history.shape[1] <= 10
+        return tuple(history[:, i : history.shape[1] - 2 + i].T for i in range(3))
+
+    layer = SimpleNamespace(
+        ngram_embedding=SimpleNamespace(read_cpu=read),
+        context_len=2,
+        _previous_context=lambda inputs, cache: mx.array([[10, 11]], dtype=mx.int64),
+    )
+    history, packed = qwen4_language.Qwen4ExpNGramEmbedding.prepare_rows(
+        layer, mx.arange(12, 12 + width)[None], None
+    )
+    assert history[0].tolist() == list(range(10, 12 + width))
+    assert len(seen) == (1 if width == 8 else 2)
+    for i, piece in enumerate(packed):
+        assert piece.reshape(-1).tolist() == list(range(10 + i, 10 + width + i))
+
+
+@pytest.mark.parametrize("rows", [2, 5, 8, 16])
+def test_mtp_last_draft_keeps_all_history_and_next_proposal(rows):
+    config = _tiny_config().text_config
+    mx.random.seed(614)
+    head = qwen4_language.Qwen4ExpMTPModule(config)
+    head.eval()
+    embed = nn.Embedding(config.vocab_size, config.hidden_size)
+    history = [qwen4_language.QSAKVCache()]
+    short = [qwen4_language.QSAKVCache()]
+    for count in (rows, 1, rows + 1, 1):
+        hidden = mx.random.normal((1, count, config.hidden_size * config.hc_count))
+        tokens = mx.arange(1, count + 1, dtype=mx.int32)[None]
+        full = head(hidden, tokens, embed, history)
+        tail = head(hidden, tokens, embed, short, last_draft=count != 1)
+        for actual, expected in zip(tail, full, strict=True):
+            assert actual.shape == expected[:, -1:].shape
+            assert mx.allclose(actual, expected[:, -1:], atol=1e-5, rtol=1e-5).item()
+        assert history[0].offset == short[0].offset
+        used = short[0].offset
+        for field in ("keys", "values"):
+            ref = getattr(history[0], field)[:, :, :used]
+            assert mx.array_equal(getattr(short[0], field)[:, :, :used], ref).item()
+        assert mx.array_equal(history[0].index_keys, short[0].index_keys).item()

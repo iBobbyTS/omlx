@@ -91,6 +91,7 @@ from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
 
 from omlx.utils.hardware import is_m4_max
 
+from . import qwen4_expert_pairs
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
@@ -257,7 +258,7 @@ _GATE_UP_HEAD = r"""
     float result[2 * RPS];
 """
 
-_GATE_UP_SHARED = r"""
+_GATE_UP_SHARED_BEGIN = r"""
     if (b == 0) {
       // shared_expert_gate: MLX's qmv for its one output row. First in the
       // grid, so its serial K walk overlaps the expert blocks.
@@ -274,6 +275,8 @@ _GATE_UP_SHARED = r"""
     }
     if (b <= NS / ROWS) {
       const int out_row = (b - 1) * ROWS + int(simd_gid) * RPS;
+"""
+_GATE_UP_SHARED_END = r"""
       st::qmv_rows<T, K, RPS, RPS>(
           (const device uint8_t*)sg_w, sg_s, sg_b, out_row,
           (const device uint8_t*)su_w, su_s, su_b, out_row,
@@ -284,16 +287,22 @@ _GATE_UP_SHARED = r"""
     b -= 1 + NS / ROWS;
 """
 
-_GATE_UP_ROUTED = r"""
+_GATE_UP_SHARED = _GATE_UP_SHARED_BEGIN + _GATE_UP_SHARED_END
+
+_GATE_UP_ROUTED_BEGIN = r"""
     const int slot = b / (NI / ROWS);
     const int out_row = (b % (NI / ROWS)) * ROWS + int(simd_gid) * RPS;
     const size_t expert = size_t(rhs[slot]);
+"""
+_GATE_UP_ROUTED_END = r"""
     rt::qmv_rows<T, K, RPS, RPS>(
         (const device uint8_t*)w, scales, biases, expert * (2 * NI) + out_row,
         (const device uint8_t*)w, scales, biases, expert * (2 * NI) + NI + out_row,
         x, simd_lid, result);
     swiglu_store<T, RPS>(result, y + size_t(slot) * NI + out_row, simd_lid);
 """
+
+_GATE_UP_ROUTED = _GATE_UP_ROUTED_BEGIN + _GATE_UP_ROUTED_END
 
 # Threadgroup (32, NPART): simdgroup j < TOPK computes RPS rows of selected
 # expert j (simdgroup TOPK the shared expert's), then simdgroup 0 combines.
@@ -532,7 +541,9 @@ def _window_experts(source):
 
 
 @cache
-def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format, split=False):
+def _gate_up_window_kernel(
+    routed: _Format, shared: _Format, gate: _Format, split=False, paired=False
+):
     """The folded gate+up/SwiGLU launch for every row of a verify window."""
     header = (
         _COMMON
@@ -540,11 +551,21 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format, spli
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
+    if paired:
+        logger.info("Qwen4 paired gate/up verification enabled")
+        for namespace in ("rt", "st"):
+            header += f"namespace {namespace} {{\n{qwen4_expert_pairs.PAIR_ROWS}\n}}\n"
+        shared_body = _GATE_UP_SHARED_BEGIN + qwen4_expert_pairs.SHARED + _GATE_UP_SHARED_END
+        routed_body = _GATE_UP_ROUTED_BEGIN + qwen4_expert_pairs.ROUTED + _GATE_UP_ROUTED_END
+    else:
+        shared_body = _GATE_UP_SHARED
+        routed_body = _window_experts(_GATE_UP_ROUTED) if split else _GATE_UP_ROUTED
     return mx.fast.metal_kernel(
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
             + ("_staged" if split else "")
+            + ("_paired" if paired else "")
         ),
         input_names=[
             "x", "w", "scales", "biases",
@@ -553,9 +574,7 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format, spli
         ],
         output_names=["y"],
         header=header,
-        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + (
-            _window_experts(_GATE_UP_ROUTED) if split else _GATE_UP_ROUTED
-        ) + "    }\n",
+        source=_GATE_UP_WINDOW_HEAD + shared_body + routed_body + "    }\n",
     )
 
 
@@ -813,7 +832,18 @@ def _build_plan(block, *, split=False) -> _Plan | None:
         down_threadgroup=(32, top_k + 1, 1),
         shared_gate_up_operands=shared_gate_up,
         shared_down_operands=shared_down,
-        window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt, split),
+        window_gate_up_kernel=_gate_up_window_kernel(
+            gu_fmt, sgu_fmt, g_fmt, split,
+            paired=(
+                not split
+                and top_k == 8
+                and hidden == 2048
+                and inter == width == 512
+                and gu_fmt == _Format(4, 64, True)
+                and sgu_fmt == _Format(8, 128, True)
+                and is_m4_max()
+            ),
+        ),
         window_down_kernel=_down_window_kernel(d_fmt, sd_fmt, split),
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,

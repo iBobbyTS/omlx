@@ -1734,3 +1734,24 @@ def test_qwen4_fused_verify_multi_row_blocks_need_row_exact_arming(qwen4_verify)
         )
         transaction.abort()
     assert qwen4_verify == [1]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [7, 8, 16])
+def test_m4_qwen4_output_verify_matches_single_steps_and_rejected_suffix(
+    monkeypatch, qwen4_verify, rows
+):
+    monkeypatch.setattr(prework_mod, "is_m4_max", lambda: True)
+    module = _real_qwen4_decode_module(((8, 64),) * 4, 924, mx.bfloat16, 2048, 32)
+    module.out_proj = _random_projection(4096, 2048, 8, 64, mx.bfloat16)
+    module.eval()
+    inputs, conv, state = _verify_inputs(rows, 177 + rows, mx.bfloat16, 2048, 32)
+    steps = [inputs[:, t : t + 1] for t in range(rows)]
+    want, _ = _decode_steps(module, steps, conv, state)
+    kept = rows - 3
+    _, partial = _decode_steps(module, steps[:kept], conv, state)
+    result, cache, transaction = _verify_block(module, inputs, conv, state)
+    assert qwen4_verify == [rows]
+    assert _same(mx.concatenate(want, axis=1), result)
+    transaction.commit([kept])
+    assert _same(partial[0], cache[0]) and _same(partial[1], cache[1])

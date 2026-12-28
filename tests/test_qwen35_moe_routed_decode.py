@@ -1090,3 +1090,24 @@ def test_mapped_expert_fields_share_their_shard_but_respect_each_extent(tmp_path
     assert first.mapped_fields[0].tobytes() == bytes(range(3, 17))
     assert first.mapped_fields[1].tobytes() == bytes(range(34, 38))
     assert last.mapped_fields[0].tobytes() == bytes(range(56, 64))
+
+
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 7, 8, 16])
+def test_paired_verify_matches_independent_rows_across_routing_slots(monkeypatch, width):
+    block = _block(2048, 512, top_k=8, bits=4, group_size=64)
+    monkeypatch.setattr(routed, "is_m4_max", lambda: False)
+    before = routed._build_plan(block)
+    monkeypatch.setattr(routed, "is_m4_max", lambda: True)
+    after = routed._build_plan(block)
+    assert after.window_gate_up_kernel is not before.window_gate_up_kernel
+    x = mx.random.normal((width, 2048), dtype=mx.bfloat16)
+    scores = mx.softmax(mx.random.normal((width, 8)), axis=-1).astype(x.dtype)
+    for ids in (
+        [list(range(8)) for _ in range(width)],
+        [[(3 * r + j) % 20 for j in range(8)] for r in range(width)],
+        [list(range((r % 4) * 8, (r % 4 + 1) * 8)) for r in range(width)],
+    ):
+        indices = mx.array(ids, dtype=mx.uint32)
+        ref = routed.routed_window(before, x, indices, scores)
+        paired = routed.routed_window(after, x, indices, scores)
+        assert _same_bits(ref, paired)

@@ -1692,6 +1692,14 @@ def _qwen4_verify_out_tile(rows):
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+def _m4_gdn_output_tile(rows):
+    if rows in (8, 16):
+        return 4, 4
+    if rows == 7:
+        return 2, 7
+    return _qwen4_verify_out_tile(rows)
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1742,7 +1750,10 @@ def _build_qwen4_verify_plan(module):
             out.group_size,
             out.mode,
             dtype,
-            _qwen4_verify_out_tile,
+            _m4_gdn_output_tile if (
+                out.bits == 8 and out.group_size == 64 and module.hidden_size == 2048
+                and module.value_dim == 4096 and is_m4_max()
+            ) else _qwen4_verify_out_tile,
             unrolled=True,
         )
         if in_rows is None or out_rows is None:
