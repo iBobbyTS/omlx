@@ -1,3 +1,5 @@
+> **M4 Max 特化版请先看[本仓库首页](README.md)**。以下为原版 oMLX 通用说明，安装包与启动参数按上游版本编写。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">

@@ -16,7 +16,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omlx"
 dynamic = ["version"]
-description = "LLM inference server, optimized for your Mac"
+description = "oMLX for M4 Max, tuned for Qwen4-35B-A3B oQ4e-MTP"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11,<3.14"
@@ -233,9 +233,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jundot/omlx"
-Documentation = "https://github.com/jundot/omlx#readme"
-Repository = "https://github.com/jundot/omlx"
+Homepage = "https://github.com/iBobbyTS/omlx"
+Documentation = "https://github.com/iBobbyTS/omlx#readme"
+Repository = "https://github.com/iBobbyTS/omlx"
 
 [project.scripts]
 omlx = "omlx.cli:main"

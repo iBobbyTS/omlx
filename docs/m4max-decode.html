@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Qwen4 · 推理实测</title>
+<style>
+:root{
+ color-scheme:light dark;
+ --paper:light-dark(#f6f7f8,#15181c);--card:light-dark(#ffffff,#1e232a);
+ --ink:light-dark(#18222d,#eff4f9);--dim:light-dark(#506071,#b4bfcd);
+ --hair:light-dark(#dce3e9,#384452);--subtle:light-dark(#edf1f4,#2b3541);
+ --green:light-dark(#036a59,#78dac6);--green-soft:light-dark(#e8f6f1,#193f3b);
+ --blue:light-dark(#275fbd,#92baff);--blue-soft:light-dark(#edf3ff,#1c3459);
+ --cool:light-dark(#778a9c,#99a9bd);--warm:light-dark(#ae461e,#ffaa81);
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1180px;margin:0 auto;padding:clamp(13px,4.5vw,56px)}
+header{padding:5px 0 24px}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:clamp(28px,4vw,43px);font-weight:670;line-height:1.32;letter-spacing:-.03em;margin:13px 0 8px}
+h2{font-weight:650;font-size:20px;line-height:1.46;letter-spacing:-.02em}
+h3{font-size:15px;font-weight:620}
+small,.note,footer{font-size:13px;color:var(--dim)}
+b,strong{font-weight:630}
+.eyebrow,.row,.heading,.tools,.tags,.paneChoices{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.eyebrow,.heading{justify-content:space-between}
+.eyebrow{color:var(--dim);font-size:13px;letter-spacing:.01em}
+.brand{color:var(--green);font-weight:650}
+.brand::before{content:"";display:inline-block;background:var(--green);width:9px;height:9px;border-radius:3px;margin-right:9px}
+h1+p{color:var(--dim);font-size:15px}
+section{border:1px solid var(--hair);background:var(--card);border-radius:17px;padding:clamp(15px,2.6vw,28px);margin:0 0 18px}
+.heading{margin-bottom:15px}
+.note{margin-top:13px}
+.tools{gap:12px 16px}
+.tools label,.row label{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--dim);flex-wrap:wrap}
+button,select,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--hair);border-radius:8px;padding:7px 11px;min-height:36px;max-width:100%}
+button,select,summary,label:has(input[type="checkbox"]){cursor:pointer}
+button,select{font-weight:520;font-size:14px}
+button:hover,select:hover{border-color:var(--cool)}
+button[aria-pressed="true"]{background:var(--green-soft);border-color:var(--green);color:var(--green);font-weight:650}
+input[type=checkbox]{margin:0;min-height:unset;width:16px;height:16px;accent-color:var(--green)}
+input[type=number]{width:100%;font:500 16px/1.4 -apple-system,sans-serif;font-variant-numeric:tabular-nums;margin-top:6px}
+input[aria-invalid=true]{border-color:var(--warm)}
+#mix{margin-bottom:16px}
+#weights{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:12px;margin:12px 0}
+#weights label{color:var(--dim);font-size:13px}
+summary{font-size:14px;color:var(--green);font-weight:550;padding:3px 0}
+details{margin:8px 0 12px}
+#total{font-variant-numeric:tabular-nums;font-weight:500;color:var(--dim);font-size:14px;margin:18px 0 5px}
+#headline{display:flex;flex-wrap:wrap;gap:6px 30px;font-size:18px;line-height:1.6;margin:0 0 15px;font-weight:570}
+#headline span{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:0 10px}
+#headline small{font-size:14px;font-weight:500}
+#message{color:var(--warm);font-weight:550}
+#message:empty{display:none}
+.tablebox{max-width:100%;overflow-x:auto}
+table{border-collapse:collapse;border-spacing:0;white-space:nowrap;font-size:14px;line-height:1.48;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:11px 10px;text-align:right;font-weight:450;border-bottom:1px solid var(--hair)}
+th{font-size:13px;color:var(--dim);font-weight:530}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:first-child td{padding-top:14px}
+td small{display:block;font-size:12px;font-weight:430;line-height:1.6}
+td.colname{font-weight:620}
+td.best,.pos{color:var(--green);font-weight:650}
+.neg{color:var(--warm)}
+span.quiet,.dim{color:var(--dim)}
+#results .rate{min-width:148px;width:19%}
+.barline{display:flex;align-items:center;gap:12px}
+.track{flex:1;height:9px;background:var(--subtle);border-radius:3px;min-width:49px}
+.track i{display:block;height:100%;background:var(--cool);border-radius:3px}
+.local .track i{background:var(--green)}
+.matched .track i{background:var(--blue)}
+.local .colname small{color:var(--green)}
+.matched .colname small{color:var(--blue)}
+.barline span{min-width:52px;text-align:right}
+.pairGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;margin:19px 0 10px}
+.effect strong{font-size:23px;letter-spacing:-.015em;font-variant-numeric:tabular-nums}
+.effect p{font-size:13px;color:var(--dim);font-variant-numeric:tabular-nums}
+.effect h3{margin-bottom:4px}
+hr{border:0;border-top:1px solid var(--hair);margin:20px 0}
+#pair{background:var(--card)}
+#receiptTitle,#jobNote{margin:0 0 12px;color:var(--dim)}
+#turns{display:grid;row-gap:5px;font-size:13px;font-variant-numeric:tabular-nums}
+.turn{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(130px,1fr) minmax(92px,4fr) minmax(58px,auto);align-items:center;gap:14px;min-height:24px}
+.pairTimes{color:var(--dim);text-align:right}
+.turn span:last-child{text-align:right}
+.diffTrack{height:19px;position:relative}
+.diffTrack::after{position:absolute;content:"";top:0;left:50%;width:1px;height:100%;background:var(--hair)}
+.diffTrack i{position:absolute;display:block;top:4px;height:11px;border-radius:2px;background:var(--green)}
+.diffTrack i.delay{background:var(--warm)}
+.key{display:inline-block;width:9px;height:9px;border-radius:3px;margin:0 5px 0 12px;vertical-align:1px;background:var(--green)}
+.key:first-child{margin-left:0}
+.key.delay{background:var(--warm)}
+#timeline{max-height:28rem;overflow:auto}
+.tags{margin:5px 0 12px;font-size:13px;color:var(--dim)}
+.tag{background:var(--subtle);color:var(--ink);border-radius:7px;padding:4px 9px;font-variant-numeric:tabular-nums}
+footer{padding:4px 3px 15px;line-height:1.85}
+@media(max-width:865px){#weights{grid-template-columns:repeat(4,minmax(0,1fr))}.pairGrid{gap:18px}.tablebox th:first-child,.tablebox td:first-child{position:sticky;left:0;background:var(--card);z-index:1;padding-right:12px}#results .rate{min-width:128px}.tools label{font-size:13px}}
+@media(max-width:600px){#weights{grid-template-columns:repeat(2,minmax(0,1fr))}.pairGrid{grid-template-columns:1fr;gap:11px}.effect{display:grid;grid-template-columns:1fr auto;align-items:baseline}.effect strong{font-size:18px}.effect p{grid-column:1 / -1}.turn{grid-template-columns:minmax(107px,1.25fr) minmax(45px,1fr) minmax(48px,auto);gap:6px;font-size:12px}td,th{padding:10px 8px}.heading{align-items:flex-start}#headline{font-size:16px}button,select{font-size:13px}header{padding-bottom:19px}.tools{gap:9px}.tablebox td:first-child{font-size:13px}.barline .track{display:none}#results .rate{width:auto;min-width:74px}.barline{justify-content:end}.eyebrow{gap:4px}h2{font-size:18px}}
+@media screen and (max-width:1000px){
+ #results,#results tbody{display:block}
+ #results thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ #results tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 8px;border-top:1px solid var(--hair);padding:15px 0}
+ #results tbody td{display:block;border:0;padding:0;background:none;text-align:left;min-width:0;font-size:14px}
+ #results tbody td:first-child{position:static;grid-column:1/-1;font-size:15px}
+ #results td:first-child small{display:inline-block;margin-left:10px}
+ #results td:not(:first-child)::before{display:block;content:attr(data-metric);font-size:12px;color:var(--dim);font-weight:450;margin-bottom:2px}
+ #results tbody .rate{min-width:0;width:auto}
+ #results .barline{justify-content:start}
+ #results .track{display:none}
+ #results .barline span{text-align:left;min-width:0}
+}
+@media screen and (min-width:730px) and (max-width:1000px){
+ #results tbody{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 26px}
+ #results tbody.released{grid-template-columns:repeat(3,minmax(0,1fr));gap:0 18px}
+ #results tbody.released td:not(:first-child)::before{font-size:11px}
+}
+@media(max-width:600px){
+ #presets{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+ #presets button{padding-left:4px;padding-right:4px}
+ #headline{display:grid;gap:5px}
+ #headline span{justify-content:space-between}
+ #total{font-size:13px}
+ .turn{grid-template-columns:minmax(110px,1.2fr) minmax(44px,1fr) minmax(50px,auto);row-gap:0;margin-bottom:6px}
+ .turn .pairTimes{grid-area:2/1;text-align:left}
+ .turn .diffTrack{grid-area:1/2/3/3}
+ .turn span:last-child{grid-area:1/3/3/4}
+}
+@media(pointer:coarse){button,select{min-height:44px}summary{padding:9px 0}}
+@media print{body{background:var(--card);font-size:11pt}main{padding:0}.tablebox{overflow:visible}table{font-size:9pt}section{break-inside:avoid}button[aria-pressed=false]{display:none}#timeline{max-height:none;overflow:visible}th,td{padding:6px 4px}section{padding:12px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow"><span class="brand">Qwen4-35B-A3B · oQ4e-MTP</span><span>M4 Max 36 GB　/　高能耗模式　/　PLE SSD</span></div>
+<h1>推理速度与任务能耗</h1>
+<p>同一份主干，单流推理。用相同的输入、输出和工具操作，对照三条推理路径。</p>
+</header>
+<section aria-labelledby="mixTitle">
+<div class="heading">
+<h2 id="mixTitle">按工作量比较</h2>
+<div class="paneChoices" role="group" aria-label="工单组合" id="presets"></div>
+</div>
+<details id="mix">
+<summary>调整各任务次数</summary>
+<div id="weights"></div>
+<p class="note">每项可填 0–100 次。使用实测时间和焦耳数按次数加总，不估计工单之间的缓存复用。</p>
+</details>
+<div class="tools">
+<label>测量顺序 <select id="order"><option value="both">两轮均值</option><option value="0">首轮</option><option value="1">反向</option></select></label>
+<label><input type="checkbox" id="start">每项计入启动和预热</label>
+<label><input type="checkbox" id="controls">显示旧版与同位宽对照</label>
+</div>
+<p id="message" role="alert"></p>
+<div id="aggregation">
+<p id="total"></p>
+<p id="headline" aria-live="polite"></p>
+<div class="tablebox">
+<table id="results" aria-label="按工作量和顺序统计的实测结果">
+<thead><tr id="resultHead"></tr></thead>
+<tbody id="totals"></tbody>
+</table>
+</div>
+<p class="note" id="allocation"></p>
+<hr>
+<h3>吞吐提升来自哪里</h3>
+<div class="tablebox">
+<table aria-label="对照上一个版本，拆分既有量化功能与本地改动">
+<thead><tr><th>推理路径</th><th>旧版 tok/s</th><th>同位宽旧版</th><th>新版 tok/s</th><th>草稿量化</th><th>本地改动</th><th>总提升</th><th>整机节能</th></tr></thead>
+<tbody id="attribution"></tbody>
+</table>
+</div>
+<p class="note">旧版为本项目提交 84d4a07。先单独启用 oMLX 已有的外置草稿量化，再在相同位宽下比较本地改动。两个阶段的吞吐倍率相乘得到总倍率。原生 MTP 不使用外置草稿。</p>
+</div>
+</section>
+<section aria-labelledby="pairTitle" id="pair">
+<div class="heading">
+<h2 id="pairTitle">逐项对照</h2>
+<div class="tools"><label>候选 <select id="candidate"></select></label><label>参照 <select id="reference"></select></label></div>
+</div>
+<div class="pairGrid" id="pairSummary" aria-live="polite"></div>
+<div class="tablebox">
+<table aria-label="每张工单各运行一次的性能差">
+<thead><tr><th>任务</th><th>候选用时 s</th><th>参照用时 s</th><th>吞吐变化</th><th>思考 tok/s</th><th>整机节能 J</th><th>芯片节能 J</th></tr></thead>
+<tbody id="taskRows"></tbody>
+</table>
+</div>
+<p class="note">表中逐项各做一次，只受测量顺序与启动选项影响。思考速率按候选、参照排列，取各段首末事件之间的 token 增量除以总时间。节能为参照减去候选，正数表示省下的焦耳。</p>
+<hr>
+<div class="heading">
+<h2>交付时间</h2>
+<label class="row">任务 <select id="milestone" aria-label="选择交付任务"></select></label>
+</div>
+<p id="jobNote" class="note"></p>
+<div class="tablebox"><table aria-label="代码、工具和思考各阶段的实测到达时间">
+<thead><tr><th>阶段</th><th>候选</th><th>参照</th><th>候选减少</th></tr></thead>
+<tbody id="deliveryRows"></tbody></table></div>
+<p class="note">到达时刻和累计能量从首个请求开始，勾选启动后从进程创建算起。各段单独的时长不含启动。代码行定位到首次覆盖该位置的流式事件，完整代码块计入结束围栏。</p>
+<hr>
+<div class="heading">
+<h2>工具流程的 16 轮请求</h2>
+<select id="turnMode" aria-label="工具时间口径"><option value="receipts">累计到回执</option><option value="calls">每轮模型响应</option></select>
+</div>
+<p id="receiptTitle" class="note" aria-live="polite"></p>
+<div class="tags"><span><i class="key"></i>候选提前</span><span><i class="key delay"></i>候选延后</span></div>
+<div id="turns"></div>
+<p class="note">时间按候选 / 参照排列。前 15 轮各有一次本地工具操作，最后一轮生成最终报告。逐轮响应只计该轮模型请求，累计回执包含工具执行，勾选启动时加上进程准备。</p>
+</section>
+<section aria-labelledby="traceTitle">
+<div class="heading">
+<h2 id="traceTitle">双驻留如何切换</h2>
+<div class="tools"><label>版本 <select id="traceMode"></select></label><label>任务 <select id="traceTask"></select></label>
+<label>顺序 <select id="traceOrder"><option value="0">首轮</option><option value="1">反向</option></select></label></div>
+</div>
+<div class="tags" id="traceStats" aria-live="polite"></div>
+<div id="timeline" class="tablebox">
+<table aria-label="双驻留策略实际切换记录">
+<thead><tr><th>请求</th><th>有效轮次</th><th>切换方向</th><th>当前接受率</th><th>另一头</th><th>当前 tok/s</th><th>另一头</th><th>触发</th></tr></thead>
+<tbody id="switches"></tbody>
+</table>
+</div>
+<p class="note">只计神经草稿的有效窗口，复制和边界截断单列于原始记录。接受率只统计实际判定到首次拒绝的位置。首次试用和进入正文时尚未观察到的速度显示为长横线。</p>
+</section>
+<footer id="population"></footer>
+</main>
+<script type="application/json" id="measurements">{"modes":[{"id":"mtp_adaptive","kind":"mtp","name":"原生 MTP","label":"旧版","format":"内置","runs":{"reason":[{"s":66.19156980514526,"j":6164.9317,"chip":3756.39184,"timed":66.19157,"prepare":8.971092939376831,"prepareJ":242.00159437192298,"prepareChip":126.82707684242774,"ttft":2.588029,"gb":21.20275265723467,"thoughtN":8191,"thoughtS":63.592166999999996,"cycles":3109.0,"busy":253,"low":0,"longest":0,"mhz":1578,"cpuPeak":68.336197,"gpuPeak":73.416138},{"s":63.747812271118164,"j":5814.59619,"chip":3573.89214,"timed":63.747812,"prepare":9.87714672088623,"prepareJ":215.49453873485004,"prepareChip":108.57496287103554,"ttft":2.427158,"gb":21.229536969214678,"thoughtN":8191,"thoughtS":61.313004,"cycles":3109.0,"busy":245,"low":0,"longest":0,"mhz":1578,"cpuPeak":71.46344,"gpuPeak":75.895058}],"agent":[{"s":105.4317831993103,"j":10268.61065,"chip":5976.67609,"timed":105.428863,"prepare":9.877755880355835,"prepareJ":241.90202374362613,"prepareChip":121.83009375005244,"ttft":2.619078,"gb":21.871859374456108,"thoughtN":1221,"thoughtS":10.967449,"cycles":3279.0,"busy":352,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.527725,"gpuPeak":81.857841,"tools":95.54745292663574,"seal":97.14688730239868,"sealJ":9470.216060662717,"calls":[2.9515862464904785,11.213163137435913,7.264125108718872,5.435548305511475,9.673709154129028,6.910526990890503,11.993483781814575,7.492865085601807,1.0934062004089355,3.621535062789917,8.08546781539917,9.766372919082642,7.840320110321045,1.5244050025939941,0.6809380054473877,8.281635761260986],"receipts":[2.952716112136841,14.171373128890991,21.438420057296753,26.994564294815063,36.77979516983032,43.87829303741455,56.014456272125244,63.50979733467102,64.6041431427002,68.29830718040466,76.69400930404663,86.5498902797699,94.50028109550476,96.46473407745361,97.14688730239868,105.4317831993103]},{"s":103.26870393753052,"j":9687.31145,"chip":5649.8049,"timed":103.266457,"prepare":10.394011735916138,"prepareJ":208.92149644640165,"prepareChip":103.81746492608713,"ttft":2.688033,"gb":21.8718745065853,"thoughtN":1221,"thoughtS":10.689820999999998,"cycles":3279.0,"busy":340,"low":2,"longest":1,"mhz":1578.0,"cpuPeak":74.89727,"gpuPeak":82.149246,"tools":93.66807079315186,"seal":95.24622821807861,"sealJ":8977.05619372673,"calls":[3.008049249649048,10.88642692565918,7.132163047790527,5.2944560050964355,9.462327003479004,6.835664987564087,11.743941068649292,7.395389795303345,1.1115238666534424,3.552396059036255,7.9730730056762695,9.516849994659424,7.671969175338745,1.4248356819152832,0.6590049266815186,8.019919872283936],"receipts":[3.0094542503356934,13.902072191238403,21.037830114364624,26.453009128570557,36.023110151290894,43.03794622421265,54.978424072265625,62.376543283462524,63.48904323577881,67.13828825950623,75.40065097808838,85.00179123878479,92.74804019927979,94.5860002040863,95.24622821807861,103.26870393753052]}],"code":[{"s":73.9988579750061,"j":6883.71138,"chip":4169.19006,"timed":73.998858,"prepare":10.297901153564453,"prepareJ":245.25064457195157,"prepareChip":113.81535101922489,"ttft":2.486659,"gb":21.218759136274457,"thoughtN":4094,"thoughtS":32.230062,"cycles":3270.0,"busy":286,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.310059,"gpuPeak":77.630859,"implementation":45.963245,"block":45.963245,"blockJ":4170.367816521362},{"s":72.30715990066528,"j":6509.32075,"chip":3961.18682,"timed":72.30716,"prepare":9.870244026184082,"prepareJ":198.1719757101922,"prepareChip":95.5913982721269,"ttft":2.412585,"gb":21.22953738644719,"thoughtN":4094,"thoughtS":31.534568999999998,"cycles":3270.0,"busy":279,"low":0,"longest":0,"mhz":1578,"cpuPeak":64.74295,"gpuPeak":76.588684,"implementation":44.907901,"block":44.907901,"blockJ":3951.6524841151895}],"source":[{"s":78.54155611991882,"j":7377.93653,"chip":4474.13186,"timed":78.541556,"prepare":10.376641988754272,"prepareJ":252.3637897474777,"prepareChip":119.68381281282535,"ttft":2.539952,"gb":21.22718288190663,"thoughtN":4094,"thoughtS":36.434162,"cycles":3612.0,"busy":303,"low":0,"longest":0,"mhz":1578,"cpuPeak":74.825951,"gpuPeak":79.779167,"implementation":53.683293,"block":78.533551,"blockJ":7377.149500803063},{"s":76.40604615211487,"j":6887.95044,"chip":4200.53754,"timed":76.406046,"prepare":9.88719892501831,"prepareJ":205.98932571060493,"prepareChip":94.61428833993178,"ttft":2.419036,"gb":21.237960632890463,"thoughtN":4094,"thoughtS":35.374952,"cycles":3612.0,"busy":295,"low":0,"longest":0,"mhz":1578,"cpuPeak":69.633347,"gpuPeak":77.118538,"implementation":52.114598,"block":76.398644,"blockJ":6887.259139617795}],"inventory":[{"s":92.60579586029053,"j":8939.16154,"chip":5352.29001,"timed":92.605796,"prepare":9.875946283340454,"prepareJ":263.1414384841007,"prepareChip":128.7394419494758,"ttft":2.595074,"gb":21.258831914514303,"thoughtN":8190,"thoughtS":61.60671000000001,"cycles":3800.0,"busy":358,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.118767,"gpuPeak":81.450729,"implementation":71.108506,"block":92.592431,"blockJ":8937.767285430898},{"s":89.72991585731506,"j":8431.20838,"chip":5082.04149,"timed":89.729916,"prepare":8.851669073104858,"prepareJ":192.21313195010066,"prepareChip":101.66975079695389,"ttft":2.425164,"gb":21.278721503913403,"thoughtN":8190,"thoughtS":59.856390999999995,"cycles":3800.0,"busy":349,"low":0,"longest":0,"mhz":1578,"cpuPeak":74.534409,"gpuPeak":79.976707,"implementation":68.950336,"block":89.718784,"blockJ":8430.107494771706}],"search":[{"s":88.06486511230469,"j":8377.35421,"chip":5018.33332,"timed":88.064865,"prepare":10.358030080795288,"prepareJ":248.18554482424088,"prepareChip":114.45899220005631,"ttft":2.512021,"gb":21.252949811518192,"thoughtN":8190,"thoughtS":61.111837,"cycles":3609.0,"busy":341,"low":0,"longest":0,"mhz":1578,"cpuPeak":73.947792,"gpuPeak":81.085236,"implementation":68.684319,"block":85.669776,"blockJ":8141.24537243099},{"s":85.92172312736511,"j":7952.14511,"chip":4792.77504,"timed":85.921723,"prepare":9.782572031021118,"prepareJ":200.77031063751087,"prepareChip":98.30004493096641,"ttft":2.525987,"gb":21.252988651394844,"thoughtN":8190,"thoughtS":59.548118,"cycles":3609.0,"busy":334,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":70.022797,"gpuPeak":79.029533,"implementation":66.994264,"block":83.561179,"blockJ":7727.614280012723}],"dispatch":[{"s":68.55748987197876,"j":6437.94618,"chip":4029.59483,"timed":68.55749,"prepare":8.97312307357788,"prepareJ":203.1346210028811,"prepareChip":106.83248148582052,"ttft":2.623639,"gb":21.270938027650118,"thoughtN":8191,"thoughtS":65.921726,"cycles":3578.0,"busy":266,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":72.462685,"gpuPeak":77.469757},{"s":68.3681411743164,"j":6207.88961,"chip":3846.81437,"timed":68.368141,"prepare":8.873888731002808,"prepareJ":197.71445808703572,"prepareChip":105.73039907714823,"ttft":2.528572,"gb":21.270937900990248,"thoughtN":8191,"thoughtS":65.827209,"cycles":3578.0,"busy":262,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":71.747665,"gpuPeak":77.066505}]}},{"id":"df_adaptive","kind":"df","name":"DFlash2","label":"旧版","format":"BF16","runs":{"reason":[{"s":65.69577121734619,"j":6898.71932,"chip":4225.3868,"timed":65.695771,"prepare":10.060827016830444,"prepareJ":253.96829661310363,"prepareChip":124.55311306481431,"ttft":2.600682,"gb":21.465044483542442,"thoughtN":8191,"thoughtS":63.084489,"cycles":2748.0,"busy":250,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":74.162201,"gpuPeak":81.812759},{"s":63.70569396018982,"j":6527.71382,"chip":4039.46586,"timed":63.705694,"prepare":10.027324199676514,"prepareJ":203.15720182556,"prepareChip":99.42715738435649,"ttft":2.505336,"gb":21.480949832126498,"thoughtN":8191,"thoughtS":61.189814,"cycles":2757.0,"busy":242,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.497307,"gpuPeak":81.795624}],"agent":[{"s":103.49425601959229,"j":10999.67216,"chip":6420.33044,"timed":103.489102,"prepare":9.895777702331543,"prepareJ":237.0368966574742,"prepareChip":117.6244001137702,"ttft":2.725904,"gb":22.02810772880912,"thoughtN":1221,"thoughtS":10.229567,"cycles":2990.0,"busy":346,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":79.291512,"gpuPeak":85.295769,"tools":92.91756963729858,"seal":94.5711920261383,"sealJ":10088.02423135902,"calls":[3.058457136154175,10.066183090209961,7.367469787597656,5.5341880321502686,9.468909978866577,6.8920440673828125,11.97128176689148,7.2764129638671875,1.0785160064697266,3.739133834838867,7.311489105224609,9.308536052703857,7.344381809234619,1.5844988822937012,0.9160671234130859,8.917541980743408],"receipts":[3.059824228286743,13.130920171737671,20.501346111297607,26.15782594680786,35.740440130233765,42.826980113983154,54.94226002693176,62.222546100616455,63.30202007293701,67.11486101150513,74.73028612136841,84.13647818565369,91.56655097007751,93.65362405776978,94.5711920261383,103.49425601959229]},{"s":100.68866205215454,"j":10523.94469,"chip":6188.67137,"timed":100.684865,"prepare":10.12962818145752,"prepareJ":224.43075082828295,"prepareChip":113.67312482363485,"ttft":2.761246,"gb":22.03864386305213,"thoughtN":1221,"thoughtS":9.800889,"cycles":2979.0,"busy":332,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":77.570526,"gpuPeak":85.425659,"tools":90.498375415802,"seal":92.09011197090149,"sealJ":9656.98520203369,"calls":[3.0678868293762207,9.685281038284302,7.209152936935425,5.4196507930755615,9.161314725875854,6.703780889511108,11.770944833755493,7.11008620262146,1.0704879760742188,3.626995086669922,7.2275800704956055,9.07663607597351,7.113361835479736,1.5284991264343262,0.7267169952392578,8.594385862350464],"receipts":[3.0695197582244873,12.760420799255371,19.973702907562256,25.52499485015869,34.8062539100647,41.699869871139526,53.61670398712158,60.728954792022705,61.800490856170654,65.51292276382446,73.03745007514954,82.20663571357727,89.40149474143982,91.3620297908783,92.09011197090149,100.68866205215454]}],"code":[{"s":68.15427780151367,"j":7226.35176,"chip":4409.89,"timed":68.154278,"prepare":10.360000133514404,"prepareJ":240.28166789109014,"prepareChip":113.37116572564886,"ttft":2.475453,"gb":21.445101672783494,"thoughtN":4094,"thoughtS":31.189118,"cycles":2766.0,"busy":261,"low":1,"longest":1,"mhz":1578,"cpuPeak":76.273331,"gpuPeak":84.001312,"implementation":43.945144,"block":43.945144,"blockJ":4521.274049473894},{"s":66.70212197303772,"j":6901.87922,"chip":4229.19439,"timed":66.702122,"prepare":10.000012874603271,"prepareJ":205.44192970434767,"prepareChip":100.15038243191744,"ttft":2.426341,"gb":21.480950666591525,"thoughtN":4094,"thoughtS":30.583052000000002,"cycles":2786.0,"busy":257,"low":1,"longest":1,"mhz":1578,"cpuPeak":77.651398,"gpuPeak":83.446114,"implementation":43.079678,"block":43.079678,"blockJ":4328.103158101833}],"source":[{"s":71.94618105888367,"j":7646.20786,"chip":4683.81346,"timed":71.946181,"prepare":10.519779920578003,"prepareJ":247.46390536851044,"prepareChip":122.69690746881867,"ttft":2.52166,"gb":21.473651632666588,"thoughtN":4094,"thoughtS":35.30848,"cycles":2952.0,"busy":276,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.690994,"gpuPeak":85.07225,"implementation":51.234194,"block":71.910341,"blockJ":7642.151261810155},{"s":70.31552314758301,"j":7273.81133,"chip":4475.09826,"timed":70.315523,"prepare":10.04146409034729,"prepareJ":231.546013782849,"prepareChip":110.3029653761594,"ttft":2.538301,"gb":21.489601714536548,"thoughtN":4094,"thoughtS":34.306625000000004,"cycles":2969.0,"busy":271,"low":0,"longest":0,"mhz":1578,"cpuPeak":67.756783,"gpuPeak":83.804626,"implementation":50.056961,"block":70.282145,"blockJ":7270.159250379206}],"inventory":[{"s":83.71821999549866,"j":9098.05852,"chip":5498.26063,"timed":83.71822,"prepare":9.999349594116211,"prepareJ":246.8244688267713,"prepareChip":122.1040191922879,"ttft":2.555854,"gb":21.489857487380505,"thoughtN":8190,"thoughtS":57.763523000000006,"cycles":3204.0,"busy":324,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":78.851608,"gpuPeak":87.224968,"implementation":66.713768,"block":83.705501,"blockJ":9096.577992764216},{"s":82.1406421661377,"j":8651.35161,"chip":5263.63071,"timed":82.140642,"prepare":9.865349769592285,"prepareJ":192.88539796259403,"prepareChip":95.70801041528058,"ttft":2.42721,"gb":21.505898209288716,"thoughtN":8190,"thoughtS":56.684331,"cycles":3225.0,"busy":318,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.024399,"gpuPeak":85.602905,"implementation":65.404627,"block":82.130426,"blockJ":8650.195290944497}],"search":[{"s":80.75202918052673,"j":8713.5389,"chip":5289.64787,"timed":80.752029,"prepare":9.149089813232422,"prepareJ":225.89455548524109,"prepareChip":119.13861091416837,"ttft":2.495548,"gb":21.47795359790325,"thoughtN":8190,"thoughtS":56.967161,"cycles":3155.0,"busy":313,"low":1,"longest":1,"mhz":1578,"cpuPeak":75.460724,"gpuPeak":86.59771,"implementation":64.538987,"block":78.424149,"blockJ":8443.956442584877},{"s":79.36346888542175,"j":8335.57756,"chip":5078.54619,"timed":79.363469,"prepare":10.132044076919556,"prepareJ":212.5024393104408,"prepareChip":103.78288292768858,"ttft":2.515999,"gb":21.49393522553146,"thoughtN":8190,"thoughtS":55.96143,"cycles":3187.0,"busy":306,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":66.352547,"gpuPeak":84.10907,"implementation":63.4214,"block":77.10712,"blockJ":8083.037208816932}],"dispatch":[{"s":68.21704483032227,"j":7028.48546,"chip":4367.94113,"timed":68.217045,"prepare":10.081775188446045,"prepareJ":211.10969875958173,"prepareChip":107.85878281424712,"ttft":2.576534,"gb":21.523569965735078,"thoughtN":8191,"thoughtS":65.629902,"cycles":3027.0,"busy":262,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":72.705315,"gpuPeak":83.20031},{"s":68.3578941822052,"j":7059.61319,"chip":4388.00411,"timed":68.357894,"prepare":10.012241840362549,"prepareJ":221.93761991351283,"prepareChip":111.13419338494253,"ttft":2.430597,"gb":21.523569958284497,"thoughtN":8191,"thoughtS":65.91623899999999,"cycles":3068.0,"busy":264,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":77.223824,"gpuPeak":83.055199}]}},{"id":"dual_phase","kind":"dual","name":"双驻留","label":"旧版","format":"BF16","runs":{"reason":[{"s":66.0077612400055,"j":6216.52483,"chip":3776.29274,"timed":66.007761,"prepare":10.10547685623169,"prepareJ":251.50015479974434,"prepareChip":120.64650245139735,"ttft":2.607574,"gb":21.975307958200574,"thoughtN":8191,"thoughtS":63.389059,"cycles":3065.0,"busy":253,"low":0,"longest":0,"mhz":1578,"cpuPeak":72.204376,"gpuPeak":76.657257,"moves":[[1,64,"mtp",0.77215,0.75,117.11,0.0,0,"sample"],[1,192,"df",0.62745,0.77215,108.01,117.11,74,"acceptance"]],"heads":{"df":[128,203,282],"mtp":[2905,4791,6041]}},{"s":64.2215940952301,"j":5830.10207,"chip":3581.28827,"timed":64.221594,"prepare":10.143027067184448,"prepareJ":209.9971306361786,"prepareChip":104.07240904415848,"ttft":2.580392,"gb":21.99121330305934,"thoughtN":8191,"thoughtS":61.62960199999999,"cycles":3071.0,"busy":246,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":69.854408,"gpuPeak":76.107376,"moves":[[1,64,"mtp",0.77215,0.75,122.49,0.0,0,"sample"],[1,176,"df",0.65714,0.77215,114.59,122.49,35,"acceptance"]],"heads":{"df":[112,181,248],"mtp":[2927,4807,6070]}}],"agent":[{"s":102.55717992782593,"j":10342.74061,"chip":6013.65508,"timed":102.553051,"prepare":9.854687929153442,"prepareJ":232.6386103385782,"prepareChip":113.23191853681726,"ttft":2.731248,"gb":22.640769083984196,"thoughtN":1221,"thoughtS":10.423722,"cycles":3038.0,"busy":340,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":75.998573,"gpuPeak":83.229668,"tools":92.83406257629395,"seal":94.41030406951904,"sealJ":9581.092790086124,"calls":[3.057771921157837,10.028432846069336,7.232197046279907,5.395228147506714,9.678165912628174,6.977126121520996,11.95443320274353,7.354662895202637,1.2059731483459473,3.645314931869507,7.2731029987335205,9.620907068252563,7.219687223434448,1.5127480030059814,0.6783111095428467,8.142434120178223],"receipts":[3.0592079162597656,13.093110084533691,20.32832622528076,25.84457015991211,35.637402057647705,42.80337715148926,54.90343499183655,62.26119899749756,63.468234062194824,67.18916702270508,74.77511596679688,84.48376703262329,91.78510785102844,93.73084592819214,94.41030406951904,102.55717992782593],"moves":[[2,64,"mtp",0.71795,0.75,109.55,0.0,0,"sample"],[3,110,"mtp",0.84932,0.75,150.1,0.0,0,"phase"],[5,73,"mtp",0.91579,0.75,166.24,0.0,0,"phase"],[5,137,"df",0.8494,0.91579,154.18,166.24,247,"acceptance"],[7,65,"mtp",0.90972,0.75,143.04,0.0,0,"phase"],[7,129,"df",0.7193,0.90972,115.08,143.04,188,"acceptance"],[8,65,"mtp",0.87356,0.75,146.31,0.0,0,"phase"],[8,137,"df",0.80263,0.87356,137.67,146.31,18,"acceptance"],[11,65,"mtp",0.84146,0.75,144.94,0.0,0,"phase"],[12,64,"mtp",0.71698,0.75,112.3,0.0,0,"sample"],[13,65,"mtp",0.83444,0.75,137.32,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,145.34,0.0,0,"phase"],[16,129,"df",0.67308,0.90066,113.0,145.34,157,"acceptance"]],"heads":{"df":[1151,3191,3801],"mtp":[1397,3198,3674]}},{"s":100.74685215950012,"j":9842.27389,"chip":5739.43529,"timed":100.742464,"prepare":9.976908683776855,"prepareJ":204.4898231454951,"prepareChip":99.90352730669787,"ttft":2.735279,"gb":22.623404583893716,"thoughtN":1221,"thoughtS":10.144979,"cycles":3039.0,"busy":333,"low":1,"longest":1,"mhz":1578,"cpuPeak":75.691605,"gpuPeak":83.753105,"tools":91.22667932510376,"seal":92.78679013252258,"sealJ":9126.008748169721,"calls":[3.0550572872161865,9.791029930114746,7.074418067932129,5.347286939620972,9.59572720527649,6.85381007194519,11.761039018630981,7.157588005065918,1.116974115371704,3.5809757709503174,7.163339853286743,9.47933840751648,7.0822060108184814,1.5026848316192627,0.6652038097381592,7.955354928970337],"receipts":[3.056256055831909,12.851809024810791,19.928681135177612,25.397408962249756,35.104910135269165,42.15258431434631,54.07082223892212,61.23097014427185,62.348878145217896,66.00217318534851,73.45645523071289,83.02776718139648,90.20279431343079,92.12035012245178,92.78679013252258,100.74685215950012],"moves":[[2,64,"mtp",0.71795,0.75,112.07,0.0,0,"sample"],[3,110,"mtp",0.84932,0.75,152.51,0.0,0,"phase"],[5,73,"mtp",0.91579,0.75,167.9,0.0,0,"phase"],[5,137,"df",0.83636,0.91579,155.44,167.9,245,"acceptance"],[7,65,"mtp",0.90972,0.75,146.03,0.0,0,"phase"],[7,129,"df",0.7193,0.90972,118.44,146.03,188,"acceptance"],[8,65,"mtp",0.87356,0.75,155.68,0.0,0,"phase"],[8,137,"df",0.81333,0.87356,142.1,155.68,18,"acceptance"],[11,65,"mtp",0.84146,0.75,148.4,0.0,0,"phase"],[12,64,"mtp",0.71698,0.75,114.66,0.0,0,"sample"],[13,65,"mtp",0.83444,0.75,140.63,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,148.71,0.0,0,"phase"],[16,129,"df",0.67619,0.90066,115.91,148.71,158,"acceptance"]],"heads":{"df":[1151,3189,3792],"mtp":[1398,3199,3675]}}],"code":[{"s":70.85215497016907,"j":6863.00345,"chip":4183.44776,"timed":70.852155,"prepare":10.612411975860596,"prepareJ":247.34329998827354,"prepareChip":117.4129334842799,"ttft":2.523391,"gb":21.975308233872056,"thoughtN":4094,"thoughtS":32.364401,"cycles":3064.0,"busy":271,"low":0,"longest":0,"mhz":1578,"cpuPeak":73.09182,"gpuPeak":82.24865,"implementation":46.081474,"block":46.081474,"blockJ":4263.809388861902,"moves":[[1,64,"mtp",0.77215,0.75,118.41,0.0,0,"sample"],[1,176,"df",0.65,0.77215,109.15,118.41,33,"acceptance"],[1,1752,"mtp",0.90952,0.75,171.38,0.0,0,"phase"],[1,1848,"df",0.81967,0.90952,154.99,171.38,197,"acceptance"],[1,2016,"mtp",0.76068,0.81967,127.24,154.99,0,"acceptance"],[1,2096,"df",0.68468,0.76068,108.45,127.24,213,"acceptance"],[1,2392,"mtp",0.61053,0.68468,102.25,108.45,0,"acceptance"]],"heads":{"df":[921,2426,2954],"mtp":[2104,3749,4663]}},{"s":68.69371700286865,"j":6492.00115,"chip":3979.37515,"timed":68.693717,"prepare":10.04908013343811,"prepareJ":215.18650740846448,"prepareChip":103.0929750057077,"ttft":2.410406,"gb":21.99121342226863,"thoughtN":4094,"thoughtS":31.487063999999997,"cycles":3063.0,"busy":264,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":68.394844,"gpuPeak":82.047775,"implementation":44.676072,"block":44.676072,"blockJ":4013.230189037355,"moves":[[1,64,"mtp",0.77215,0.75,123.12,0.0,0,"sample"],[1,176,"df",0.65094,0.77215,115.02,123.12,35,"acceptance"],[1,1751,"mtp",0.90338,0.75,175.33,0.0,0,"phase"],[1,1855,"df",0.84043,0.90338,167.9,175.33,236,"acceptance"],[1,2015,"mtp",0.77778,0.84043,126.35,167.9,0,"acceptance"],[1,2095,"df",0.70909,0.77778,114.24,126.35,216,"acceptance"],[1,2391,"mtp",0.64286,0.70909,103.74,114.24,0,"acceptance"]],"heads":{"df":[928,2454,2987],"mtp":[2095,3723,4634]}}],"source":[{"s":74.18053102493286,"j":7309.22285,"chip":4470.94727,"timed":74.180531,"prepare":10.573440790176392,"prepareJ":250.03070052237035,"prepareChip":119.86623080356429,"ttft":2.549229,"gb":21.983914265409112,"thoughtN":4094,"thoughtS":35.73672800000001,"cycles":3251.0,"busy":287,"low":1,"longest":1,"mhz":1578,"cpuPeak":73.202171,"gpuPeak":83.021965,"implementation":52.795155,"block":74.171989,"blockJ":7308.26502678323,"moves":[[1,64,"mtp",0.76289,0.75,128.78,0.0,0,"sample"],[1,176,"df",0.7027,0.76289,118.02,128.78,26,"acceptance"],[1,488,"mtp",0.64706,0.7027,103.45,118.02,0,"acceptance"],[1,904,"df",0.58586,0.64706,96.82,103.45,66,"acceptance"],[1,1889,"mtp",0.91795,0.75,172.9,0.0,0,"phase"],[1,1953,"df",0.82456,0.91795,155.97,172.9,16,"acceptance"],[1,2513,"mtp",0.76562,0.82456,129.91,155.97,0,"acceptance"]],"heads":{"df":[1298,3329,4055],"mtp":[1921,3071,3902]}},{"s":72.3469750881195,"j":6945.30809,"chip":4266.00747,"timed":72.346975,"prepare":10.068745851516724,"prepareJ":207.48861783037023,"prepareChip":98.2993417643812,"ttft":2.533032,"gb":21.99986570701003,"thoughtN":4094,"thoughtS":34.873154,"cycles":3255.0,"busy":280,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":69.503555,"gpuPeak":82.496147,"implementation":51.597802,"block":72.312496,"blockJ":6941.486342881492,"moves":[[1,64,"mtp",0.76289,0.75,133.67,0.0,0,"sample"],[1,160,"df",0.70175,0.76289,125.12,133.67,244,"acceptance"],[1,496,"mtp",0.63953,0.70175,103.57,125.12,0,"acceptance"],[1,936,"df",0.55056,0.63953,94.07,103.57,110,"acceptance"],[1,1898,"mtp",0.91795,0.75,175.74,0.0,0,"phase"],[1,1962,"df",0.83929,0.91795,159.47,175.74,16,"acceptance"],[1,2514,"mtp",0.77876,0.83929,131.77,159.47,0,"acceptance"]],"heads":{"df":[1310,3351,4072],"mtp":[1914,3045,3874]}}],"inventory":[{"s":87.51673102378845,"j":8688.17588,"chip":5243.22278,"timed":87.516731,"prepare":10.140546798706055,"prepareJ":243.781721918539,"prepareChip":123.56402164195445,"ttft":2.641332,"gb":22.02923809364438,"thoughtN":8190,"thoughtS":61.247794,"cycles":3621.0,"busy":340,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.117279,"gpuPeak":85.361603,"implementation":70.511168,"block":87.504217,"blockJ":8686.719742079276,"moves":[[1,112,"mtp",0.77982,0.75,125.01,0.0,0,"sample"],[1,200,"df",0.67619,0.77982,110.85,125.01,229,"acceptance"],[1,2773,"mtp",0.88667,0.75,146.37,0.0,0,"phase"]],"heads":{"df":[622,2774,3007],"mtp":[2685,4923,6080]}},{"s":85.75659704208374,"j":8192.84913,"chip":4971.53384,"timed":85.756597,"prepare":10.144508838653564,"prepareJ":200.3131549633557,"prepareChip":96.5394441773319,"ttft":2.542858,"gb":22.02929487451911,"thoughtN":8190,"thoughtS":59.950421,"cycles":3619.0,"busy":330,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":70.281113,"gpuPeak":83.802177,"implementation":68.933474,"block":85.746235,"blockJ":8191.67856740564,"moves":[[1,112,"mtp",0.77982,0.75,128.48,0.0,0,"sample"],[1,200,"df",0.67925,0.77982,114.67,128.48,230,"acceptance"],[1,2767,"mtp",0.88667,0.75,150.81,0.0,0,"phase"]],"heads":{"df":[624,2767,3001],"mtp":[2679,4925,6076]}}],"search":[{"s":88.02301692962646,"j":8464.70791,"chip":5087.68651,"timed":88.023017,"prepare":10.604238033294678,"prepareJ":223.40323989817472,"prepareChip":112.62939214778515,"ttft":2.551065,"gb":22.07583023235202,"thoughtN":8190,"thoughtS":60.713519999999995,"cycles":3539.0,"busy":338,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.608444,"gpuPeak":81.579636,"implementation":68.560588,"block":85.518738,"blockJ":8217.131904556221,"moves":[[1,80,"mtp",0.73913,0.75,118.64,0.0,0,"sample"],[1,440,"df",0.66,0.73913,107.33,118.64,185,"acceptance"],[1,2663,"mtp",0.90833,0.75,167.13,0.0,0,"phase"],[1,2735,"df",0.85,0.90833,152.36,167.13,44,"acceptance"],[1,3327,"mtp",0.7619,0.85,122.67,152.36,0,"acceptance"]],"heads":{"df":[462,1167,1424],"mtp":[2895,6431,7851]}},{"s":86.56065487861633,"j":8117.11681,"chip":4877.69231,"timed":86.560655,"prepare":10.157140016555786,"prepareJ":216.79557209634442,"prepareChip":110.49203026080941,"ttft":2.60638,"gb":22.07632140442729,"thoughtN":8190,"thoughtS":59.658369,"cycles":3531.0,"busy":329,"low":0,"longest":0,"mhz":1578,"cpuPeak":69.34111,"gpuPeak":79.920715,"implementation":67.417399,"block":84.164881,"blockJ":7891.065661207438,"moves":[[1,80,"mtp",0.73913,0.75,114.51,0.0,0,"sample"],[1,448,"df",0.65,0.73913,108.52,114.51,208,"acceptance"],[1,2653,"mtp",0.90833,0.75,171.48,0.0,0,"phase"],[1,2717,"df",0.84239,0.90833,157.18,171.48,12,"acceptance"],[1,3317,"mtp",0.77273,0.84239,131.44,157.18,0,"acceptance"]],"heads":{"df":[464,1156,1417],"mtp":[2885,6441,7863]}}],"dispatch":[{"s":68.84015321731567,"j":6794.86962,"chip":4184.79661,"timed":68.840153,"prepare":10.50282907485962,"prepareJ":248.66446485519168,"prepareChip":124.62208971248674,"ttft":2.615125,"gb":22.017684945836663,"thoughtN":8191,"thoughtS":66.213032,"cycles":3185.0,"busy":265,"low":0,"longest":0,"mhz":1578,"cpuPeak":73.354027,"gpuPeak":80.302673,"moves":[[1,64,"mtp",0.64103,0.75,108.45,0.0,0,"sample"],[1,1648,"df",0.53763,0.64103,91.02,108.45,103,"acceptance"]],"heads":{"df":[1584,2848,3858],"mtp":[1581,2075,2709]}},{"s":67.10497713088989,"j":6456.18504,"chip":4003.92553,"timed":67.104977,"prepare":10.041377782821655,"prepareJ":204.15386162196253,"prepareChip":99.21708214431453,"ttft":2.500873,"gb":22.033834379166365,"thoughtN":8191,"thoughtS":64.593435,"cycles":3199.0,"busy":259,"low":0,"longest":0,"mhz":1578,"cpuPeak":70.267784,"gpuPeak":79.100159,"moves":[[1,64,"mtp",0.64103,0.75,113.19,0.0,0,"sample"],[1,1648,"df",0.58511,0.64103,97.76,113.19,86,"acceptance"]],"heads":{"df":[1584,2832,3827],"mtp":[1594,2079,2714]}}]}},{"id":"df_quantized","kind":"df","name":"DFlash2","label":"同位宽旧版","format":"4 位","runs":{"reason":[{"s":63.45762491226196,"j":6647.57143,"chip":4037.94358,"timed":63.457625,"prepare":10.047101020812988,"prepareJ":238.43389164403638,"prepareChip":117.5875219771063,"ttft":2.611659,"gb":21.10637056082487,"thoughtN":8191,"thoughtS":60.834475,"cycles":2769.0,"busy":242,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":75.465088,"gpuPeak":81.251282},{"s":61.54770112037659,"j":6240.46818,"chip":3828.73551,"timed":61.547701,"prepare":10.097776889801025,"prepareJ":203.2611757065293,"prepareChip":102.26860890198708,"ttft":2.381833,"gb":21.122276732698083,"thoughtN":8191,"thoughtS":59.154225,"cycles":2790.0,"busy":234,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":70.5644,"gpuPeak":81.273918}],"agent":[{"s":101.2052640914917,"j":10652.40104,"chip":6201.13291,"timed":101.202308,"prepare":9.882405281066895,"prepareJ":235.46603383734686,"prepareChip":121.91833560662292,"ttft":2.621856,"gb":21.679970767349005,"thoughtN":1221,"thoughtS":9.848089,"cycles":3026.0,"busy":336,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.210175,"gpuPeak":84.444527,"tools":91.02766299247742,"seal":92.62031698226929,"sealJ":9777.89279769295,"calls":[2.9024970531463623,9.885524988174438,7.258439064025879,5.500295877456665,9.288893222808838,6.7806878089904785,11.75925087928772,7.028119087219238,1.0957040786743164,3.769573211669922,7.002785921096802,9.309334993362427,7.105052947998047,1.5685837268829346,0.7729201316833496,8.581669807434082],"receipts":[2.9038918018341064,12.794591903686523,20.05579376220703,25.676272869110107,35.092275857925415,42.06119084358215,53.96167874336243,60.9917688369751,62.08843684196472,65.93264269828796,73.23283576965332,82.62695288658142,89.82942581176758,91.84613585472107,92.62031698226929,101.2052640914917]},{"s":98.60181188583374,"j":10225.095,"chip":5984.62484,"timed":98.599192,"prepare":10.356405019760132,"prepareJ":213.59833731724382,"prepareChip":104.26379189734075,"ttft":2.628134,"gb":21.690506484359503,"thoughtN":1221,"thoughtS":9.565149,"cycles":3022.0,"busy":324,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":77.88028,"gpuPeak":85.68293,"tools":88.79315066337585,"seal":90.3457977771759,"sealJ":9405.944811423205,"calls":[2.9026989936828613,9.655131816864014,7.085493087768555,5.387971878051758,9.106142044067383,6.585348844528198,11.44992184638977,6.917705774307251,1.056525707244873,3.6769189834594727,6.830213785171509,8.9841890335083,6.9149229526519775,1.5095429420471191,0.7304229736328125,8.253047943115234],"receipts":[2.90438175201416,12.564381837844849,19.652309894561768,25.155447006225586,34.376805782318115,41.14448571205139,52.75699973106384,59.678088903427124,60.735790967941284,64.4862129688263,71.61906886100769,80.6926748752594,87.68841481208801,89.61392188072205,90.3457977771759,98.60181188583374]}],"code":[{"s":66.3178460597992,"j":7023.79607,"chip":4243.4049,"timed":66.317846,"prepare":10.047033071517944,"prepareJ":244.35933151602882,"prepareChip":114.20031878847792,"ttft":2.471808,"gb":21.106370136141777,"thoughtN":4094,"thoughtS":30.452436000000002,"cycles":2810.0,"busy":255,"low":0,"longest":0,"mhz":1578,"cpuPeak":77.689514,"gpuPeak":83.762459,"implementation":42.883703,"block":42.883703,"blockJ":4398.106878248489},{"s":64.76108717918396,"j":6633.56273,"chip":4046.26206,"timed":64.761087,"prepare":9.971152067184448,"prepareJ":197.209476093265,"prepareChip":100.58279123923087,"ttft":2.438231,"gb":21.122276732698083,"thoughtN":4094,"thoughtS":29.615932,"cycles":2816.0,"busy":249,"low":1,"longest":1,"mhz":1578,"cpuPeak":76.408417,"gpuPeak":82.731438,"implementation":41.872585,"block":41.872585,"blockJ":4171.393825235657}],"source":[{"s":69.5410828590393,"j":7327.88417,"chip":4443.86854,"timed":69.541083,"prepare":10.557594060897827,"prepareJ":264.41291172937747,"prepareChip":119.55370157095716,"ttft":2.506251,"gb":21.11497811973095,"thoughtN":4094,"thoughtS":33.930824,"cycles":2970.0,"busy":267,"low":0,"longest":0,"mhz":1578,"cpuPeak":73.616371,"gpuPeak":84.334084,"implementation":49.45957,"block":69.53344,"blockJ":7327.037288288165},{"s":67.53638124465942,"j":6889.21831,"chip":4210.85197,"timed":67.536381,"prepare":10.049341917037964,"prepareJ":212.21530305195404,"prepareChip":108.75546123459438,"ttft":2.394713,"gb":21.130928309634328,"thoughtN":4094,"thoughtS":33.047011999999995,"cycles":2976.0,"busy":259,"low":0,"longest":0,"mhz":1578,"cpuPeak":67.276756,"gpuPeak":83.052711,"implementation":47.973741,"block":67.529303,"blockJ":6888.449894967348}],"inventory":[{"s":81.7282989025116,"j":8803.37897,"chip":5284.05656,"timed":81.728299,"prepare":10.070430994033813,"prepareJ":242.41518026692364,"prepareChip":120.94670389511816,"ttft":2.500049,"gb":21.131183557212353,"thoughtN":8190,"thoughtS":56.104268000000005,"cycles":3261.0,"busy":316,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.215492,"gpuPeak":86.98642,"implementation":64.965025,"block":81.716562,"blockJ":8802.013606884278},{"s":79.92812323570251,"j":8311.39419,"chip":5026.2031,"timed":79.928123,"prepare":9.927490711212158,"prepareJ":193.2043096157105,"prepareChip":96.46450001584364,"ttft":2.423182,"gb":21.147226782515645,"thoughtN":8190,"thoughtS":54.857441,"cycles":3258.0,"busy":310,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":70.073364,"gpuPeak":84.853317,"implementation":63.412171,"block":79.916123,"blockJ":8310.053673501994}],"search":[{"s":78.76508092880249,"j":8449.70198,"chip":5081.94983,"timed":78.765081,"prepare":10.56705904006958,"prepareJ":251.5005090250142,"prepareChip":119.96022780728987,"ttft":2.492883,"gb":21.11927979439497,"thoughtN":8190,"thoughtS":55.467372,"cycles":3193.0,"busy":304,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.61116,"gpuPeak":86.113159,"implementation":62.922903,"block":76.66907,"blockJ":8209.070725613898},{"s":77.18745803833008,"j":8070.31082,"chip":4879.48144,"timed":77.187458,"prepare":10.105037212371826,"prepareJ":202.49022616955523,"prepareChip":100.66482423959874,"ttft":2.550401,"gb":21.13526295311749,"thoughtN":8190,"thoughtS":54.159309,"cycles":3215.0,"busy":298,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":72.183296,"gpuPeak":84.708382,"implementation":61.60934,"block":75.075766,"blockJ":7836.319302874136}],"dispatch":[{"s":65.88193798065186,"j":6620.87759,"chip":4086.82798,"timed":65.881938,"prepare":10.014172077178955,"prepareJ":208.23282485190907,"prepareChip":103.59954831201648,"ttft":2.583949,"gb":21.164896981790662,"thoughtN":8191,"thoughtS":63.287229,"cycles":3066.0,"busy":253,"low":1,"longest":1,"mhz":1578,"cpuPeak":67.275635,"gpuPeak":81.854362},{"s":65.44471406936646,"j":6620.01342,"chip":4078.17169,"timed":65.444714,"prepare":10.087393760681152,"prepareJ":215.1529935115472,"prepareChip":106.68827217343073,"ttft":2.428325,"gb":21.16489781625569,"thoughtN":8191,"thoughtS":63.00513599999999,"cycles":3061.0,"busy":252,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":76.413498,"gpuPeak":81.989471}]}},{"id":"dual_quantized","kind":"dual","name":"双驻留","label":"同位宽旧版","format":"4 位","runs":{"reason":[{"s":66.0256917476654,"j":6191.3449,"chip":3760.6722,"timed":66.025692,"prepare":10.708323240280151,"prepareJ":261.7085886095403,"prepareChip":129.20329958865955,"ttft":2.569639,"gb":21.61663527227938,"thoughtN":8191,"thoughtS":63.443592,"cycles":3073.0,"busy":254,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":71.527046,"gpuPeak":76.292938,"moves":[[1,64,"mtp",0.77215,0.75,119.0,0.0,0,"sample"],[1,216,"df",0.65979,0.77215,113.38,119.0,109,"acceptance"]],"heads":{"df":[152,213,309],"mtp":[2889,4773,6020]}},{"s":63.911900997161865,"j":5927.39751,"chip":3638.95784,"timed":63.911901,"prepare":10.162667989730835,"prepareJ":202.10866593263097,"prepareChip":101.2320203944714,"ttft":2.52606,"gb":21.632540199905634,"thoughtN":8191,"thoughtS":61.374036,"cycles":2981.0,"busy":243,"low":0,"longest":0,"mhz":1578,"cpuPeak":68.974205,"gpuPeak":75.846291,"moves":[[1,64,"mtp",0.77215,0.75,114.27,0.0,0,"sample"],[1,816,"df",0.64286,0.77215,109.84,114.27,82,"acceptance"]],"heads":{"df":[752,1395,1846],"mtp":[2197,3683,4669]}}],"agent":[{"s":101.79954099655151,"j":10265.03714,"chip":5940.29591,"timed":101.796345,"prepare":9.874517917633057,"prepareJ":241.92272271192803,"prepareChip":117.12223266421341,"ttft":2.678496,"gb":22.28207988385111,"thoughtN":1221,"thoughtS":10.433522,"cycles":3049.0,"busy":336,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":75.44828,"gpuPeak":82.408707,"tools":92.07176065444946,"seal":93.6484727859497,"sealJ":9504.426137145365,"calls":[3.0014700889587402,9.852486848831177,7.196791172027588,5.418600797653198,9.77374005317688,7.029371023178101,11.939034938812256,7.105633020401001,1.1281976699829102,3.631798028945923,7.034398794174194,9.64539885520935,7.128552198410034,1.5021331310272217,0.6841540336608887,8.147543907165527],"receipts":[3.0028350353240967,12.860313892364502,20.06011390686035,25.59734296798706,35.490484952926636,42.711710929870605,54.79571986198425,61.90373396873474,63.03298902511597,66.73945307731628,74.0813159942627,83.82360291481018,91.03359603881836,92.96311402320862,93.6484727859497,101.79954099655151],"moves":[[2,64,"mtp",0.71795,0.75,109.07,0.0,0,"sample"],[3,110,"mtp",0.84932,0.75,146.66,0.0,0,"phase"],[5,73,"mtp",0.91579,0.75,165.87,0.0,0,"phase"],[5,137,"df",0.8253,0.91579,156.49,165.87,245,"acceptance"],[7,65,"mtp",0.90972,0.75,141.59,0.0,0,"phase"],[7,129,"df",0.70435,0.90972,120.35,141.59,188,"acceptance"],[8,65,"mtp",0.87356,0.75,150.72,0.0,0,"phase"],[11,65,"mtp",0.84146,0.75,144.86,0.0,0,"phase"],[12,64,"mtp",0.71698,0.75,111.16,0.0,0,"sample"],[13,65,"mtp",0.83444,0.75,139.53,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,145.8,0.0,0,"phase"],[16,129,"df",0.66346,0.90066,112.68,145.8,156,"acceptance"]],"heads":{"df":[1238,3377,4060],"mtp":[1320,3001,3455]}},{"s":100.01167583465576,"j":9778.25288,"chip":5686.38714,"timed":100.008263,"prepare":9.851154804229736,"prepareJ":212.69374616531047,"prepareChip":97.51507220388339,"ttft":2.698843,"gb":22.276770659722388,"thoughtN":1221,"thoughtS":10.221419999999998,"cycles":3052.0,"busy":328,"low":2,"longest":1,"mhz":1578.0,"cpuPeak":75.832245,"gpuPeak":83.960327,"tools":90.5713837146759,"seal":92.09739804267883,"sealJ":9059.274109919546,"calls":[3.0193018913269043,9.710606098175049,7.073174953460693,5.306747913360596,9.568365812301636,6.82269811630249,11.727631092071533,7.046296119689941,1.1122307777404785,3.5756168365478516,7.008573055267334,9.411728858947754,6.971029996871948,1.5378310680389404,0.6795511245727539,7.910560131072998],"receipts":[3.0206611156463623,12.736224174499512,19.81191110610962,25.237818956375122,34.913026094436646,41.91332697868347,53.78745412826538,60.83608293533325,61.94922709465027,65.60546588897705,72.9105920791626,82.41329908370972,89.47066307067871,91.41664004325867,92.09739804267883,100.01167583465576],"moves":[[2,64,"mtp",0.71795,0.75,111.73,0.0,0,"sample"],[3,110,"mtp",0.84932,0.75,151.83,0.0,0,"phase"],[5,73,"mtp",0.91579,0.75,167.19,0.0,0,"phase"],[5,137,"df",0.82143,0.91579,160.56,167.19,244,"acceptance"],[7,65,"mtp",0.90972,0.75,145.45,0.0,0,"phase"],[7,129,"df",0.71053,0.90972,122.33,145.45,188,"acceptance"],[8,65,"mtp",0.87356,0.75,154.35,0.0,0,"phase"],[11,65,"mtp",0.84146,0.75,147.58,0.0,0,"phase"],[12,64,"mtp",0.71698,0.75,114.88,0.0,0,"sample"],[13,65,"mtp",0.83444,0.75,140.27,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,147.72,0.0,0,"phase"],[16,129,"df",0.6699,0.90066,117.55,147.72,156,"acceptance"]],"heads":{"df":[1241,3376,4052],"mtp":[1322,3001,3456]}}],"code":[{"s":72.84755682945251,"j":6986.39305,"chip":4230.50202,"timed":72.847557,"prepare":9.106232166290283,"prepareJ":229.21437476778772,"prepareChip":118.53801255154727,"ttft":2.50119,"gb":21.616633730009198,"thoughtN":4094,"thoughtS":32.309228,"cycles":3175.0,"busy":280,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.280319,"gpuPeak":79.543793,"implementation":45.109801,"block":45.109801,"blockJ":4174.623097582223,"moves":[[1,64,"mtp",0.77215,0.75,119.23,0.0,0,"sample"],[1,224,"df",0.67327,0.77215,113.6,119.23,131,"acceptance"],[1,1744,"mtp",0.90196,0.75,169.0,0.0,0,"phase"],[1,1992,"df",0.82051,0.90196,154.51,169.0,120,"acceptance"],[1,2056,"mtp",0.70175,0.82051,110.19,154.51,0,"acceptance"],[1,2392,"df",0.5914,0.70175,101.01,110.19,100,"acceptance"]],"heads":{"df":[744,1648,2087],"mtp":[2389,4412,5530]}},{"s":68.29032230377197,"j":6378.73854,"chip":3909.91971,"timed":68.290322,"prepare":10.074359655380249,"prepareJ":225.27982203702638,"prepareChip":100.73790128666474,"ttft":2.461689,"gb":21.632540334016085,"thoughtN":4094,"thoughtS":31.448889,"cycles":3095.0,"busy":260,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":68.485123,"gpuPeak":81.162987,"implementation":44.774209,"block":44.774209,"blockJ":3996.728803456243,"moves":[[1,64,"mtp",0.77215,0.75,122.84,0.0,0,"sample"],[1,184,"df",0.63,0.77215,116.12,122.84,35,"acceptance"],[1,1759,"mtp",0.90338,0.75,174.59,0.0,0,"phase"],[1,1863,"df",0.82692,0.90338,161.98,174.59,193,"acceptance"],[1,2039,"mtp",0.73585,0.82692,123.42,161.98,0,"acceptance"],[1,2143,"df",0.68,0.73585,114.75,123.42,15,"acceptance"],[1,2471,"mtp",0.62366,0.68,105.59,114.75,0,"acceptance"]],"heads":{"df":[912,2334,2813],"mtp":[2143,3804,4741]}}],"source":[{"s":73.20155882835388,"j":7152.91687,"chip":4354.30966,"timed":73.201559,"prepare":9.15909719467163,"prepareJ":229.84238554773793,"prepareChip":119.22938742325088,"ttft":2.513933,"gb":21.604582464322448,"thoughtN":4094,"thoughtS":35.331888,"cycles":3275.0,"busy":283,"low":0,"longest":0,"mhz":1578,"cpuPeak":71.027611,"gpuPeak":82.404243,"implementation":52.357444,"block":73.193362,"blockJ":7152.004056970632,"moves":[[1,64,"mtp",0.76289,0.75,129.88,0.0,0,"sample"],[1,176,"df",0.69725,0.76289,124.67,129.88,21,"acceptance"],[1,488,"mtp",0.63953,0.69725,102.89,124.67,0,"acceptance"],[1,936,"df",0.53333,0.63953,95.05,102.89,103,"acceptance"],[1,1901,"mtp",0.91795,0.75,172.49,0.0,0,"phase"],[1,1965,"df",0.82738,0.91795,161.71,172.49,14,"acceptance"],[1,2533,"mtp",0.75207,0.82738,124.67,161.71,0,"acceptance"]],"heads":{"df":[1335,3318,4044],"mtp":[1909,3063,3891]}},{"s":71.87199687957764,"j":6826.75774,"chip":4180.44443,"timed":71.871997,"prepare":10.080467939376831,"prepareJ":204.222464215328,"prepareChip":98.93858752002075,"ttft":2.552344,"gb":21.641192611306906,"thoughtN":4094,"thoughtS":34.626675,"cycles":3284.0,"busy":275,"low":0,"longest":0,"mhz":1578,"cpuPeak":67.843697,"gpuPeak":81.807312,"implementation":51.427399,"block":71.863535,"blockJ":6825.842550296564,"moves":[[1,64,"mtp",0.76289,0.75,132.66,0.0,0,"sample"],[1,176,"df",0.69725,0.76289,126.34,132.66,21,"acceptance"],[1,488,"mtp",0.63953,0.69725,105.1,126.34,0,"acceptance"],[1,944,"df",0.53409,0.63953,96.83,105.1,107,"acceptance"],[1,1908,"mtp",0.91795,0.75,174.51,0.0,0,"phase"],[1,1972,"df",0.82249,0.91795,163.71,174.51,14,"acceptance"],[1,2524,"mtp",0.75455,0.82249,126.76,163.71,0,"acceptance"]],"heads":{"df":[1361,3342,4096],"mtp":[1892,3025,3846]}}],"inventory":[{"s":87.12982416152954,"j":8635.59464,"chip":5197.33151,"timed":87.129824,"prepare":9.098006010055542,"prepareJ":246.48970210554506,"prepareChip":117.05952458222654,"ttft":2.588667,"gb":21.68868132866919,"thoughtN":8190,"thoughtS":61.190461,"cycles":3627.0,"busy":337,"low":0,"longest":0,"mhz":1578,"cpuPeak":75.108109,"gpuPeak":85.061493,"implementation":70.325793,"block":87.116448,"blockJ":8634.054673139402,"moves":[[1,112,"mtp",0.77982,0.75,123.39,0.0,0,"sample"],[1,208,"df",0.68571,0.77982,117.76,123.39,243,"acceptance"],[1,2767,"mtp",0.88889,0.75,149.87,0.0,0,"phase"]],"heads":{"df":[637,2745,2986],"mtp":[2671,4923,6072]}},{"s":85.12636804580688,"j":8094.01529,"chip":4910.56556,"timed":85.126368,"prepare":9.950758934020996,"prepareJ":196.75167330038087,"prepareChip":99.33584284386113,"ttft":2.537961,"gb":21.669849038124084,"thoughtN":8190,"thoughtS":59.81861,"cycles":3636.0,"busy":328,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":71.865631,"gpuPeak":83.279938,"implementation":68.697733,"block":85.114836,"blockJ":8092.732995186602,"moves":[[1,112,"mtp",0.77982,0.75,128.81,0.0,0,"sample"],[1,208,"df",0.67619,0.77982,120.36,128.81,238,"acceptance"],[1,2776,"mtp",0.88889,0.75,153.02,0.0,0,"phase"]],"heads":{"df":[641,2752,2994],"mtp":[2680,4919,6067]}}],"search":[{"s":79.39505410194397,"j":8323.7885,"chip":5024.30476,"timed":79.395054,"prepare":10.611336946487427,"prepareJ":249.48363344900588,"prepareChip":120.8654861821797,"ttft":2.5062,"gb":21.68467347882688,"thoughtN":8190,"thoughtS":55.87312,"cycles":3279.0,"busy":305,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.903534,"gpuPeak":85.435287,"implementation":63.337526,"block":77.218386,"blockJ":8076.076812545606,"moves":[[1,80,"mtp",0.73913,0.75,118.02,0.0,0,"sample"],[1,312,"df",0.66364,0.73913,111.9,118.02,247,"acceptance"],[1,816,"mtp",0.5974,0.66364,99.62,111.9,0,"acceptance"]],"heads":{"df":[2517,6907,8291],"mtp":[584,959,1220]}},{"s":86.03763604164124,"j":7990.32703,"chip":4812.55861,"timed":86.037636,"prepare":10.016932010650635,"prepareJ":198.05183713652937,"prepareChip":97.58223581779262,"ttft":2.555531,"gb":21.714433485642076,"thoughtN":8190,"thoughtS":59.215641999999995,"cycles":3571.0,"busy":331,"low":1,"longest":1,"mhz":1578,"cpuPeak":72.520981,"gpuPeak":79.351654,"implementation":66.930703,"block":83.657614,"blockJ":7764.434118274773,"moves":[[1,80,"mtp",0.73913,0.75,121.74,0.0,0,"sample"],[1,312,"df",0.66981,0.73913,112.81,121.74,242,"acceptance"],[1,2691,"mtp",0.90833,0.75,170.72,0.0,0,"phase"],[1,2763,"df",0.83333,0.90833,156.13,170.72,26,"acceptance"],[1,3363,"mtp",0.77165,0.83333,125.23,156.13,0,"acceptance"]],"heads":{"df":[329,806,975],"mtp":[3059,6748,8223]}}],"dispatch":[{"s":69.14832425117493,"j":6490.47793,"chip":4009.94111,"timed":69.148324,"prepare":10.633938789367676,"prepareJ":243.58571884146548,"prepareChip":117.56528284047127,"ttft":2.535209,"gb":21.659012550488114,"thoughtN":8191,"thoughtS":66.602005,"cycles":3434.0,"busy":267,"low":0,"longest":0,"mhz":1578,"cpuPeak":74.684341,"gpuPeak":77.3498,"moves":[[1,64,"mtp",0.64103,0.75,110.23,0.0,0,"sample"],[1,576,"df",0.58242,0.64103,100.56,110.23,148,"acceptance"]],"heads":{"df":[512,900,1223],"mtp":[2899,3772,4891]}},{"s":66.97886800765991,"j":6090.11397,"chip":3773.37679,"timed":66.978868,"prepare":10.131535053253174,"prepareJ":206.6512783086812,"prepareChip":103.85682971566939,"ttft":2.41233,"gb":21.675160322338343,"thoughtN":8191,"thoughtS":64.559737,"cycles":3430.0,"busy":259,"low":0,"longest":0,"mhz":1578,"cpuPeak":72.129318,"gpuPeak":75.800117,"moves":[[1,64,"mtp",0.64103,0.75,114.15,0.0,0,"sample"],[1,600,"df",0.55556,0.64103,98.85,114.15,193,"acceptance"]],"heads":{"df":[536,922,1257],"mtp":[2871,3754,4861]}}]}},{"id":"mtp_tuned","kind":"mtp","name":"原生 MTP","label":"本地优化","format":"内置","runs":{"reason":[{"s":61.04006505012512,"j":5848.21034,"chip":3572.07726,"timed":61.040065,"prepare":8.86514925956726,"prepareJ":226.7985343190304,"prepareChip":118.80250008835104,"ttft":1.719292,"gb":21.255259409546852,"thoughtN":8191,"thoughtS":59.309894,"cycles":3010.0,"busy":238,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":69.488907,"gpuPeak":75.816483},{"s":59.410666942596436,"j":5573.09364,"chip":3422.86407,"timed":59.410667,"prepare":9.791854858398438,"prepareJ":203.5924885090716,"prepareChip":103.37393651319331,"ttft":1.583459,"gb":21.25525899231434,"thoughtN":8191,"thoughtS":57.817569,"cycles":3010.0,"busy":232,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":66.132881,"gpuPeak":76.81321}],"agent":[{"s":98.653737783432,"j":9710.82535,"chip":5640.32541,"timed":98.650198,"prepare":8.875580072402954,"prepareJ":218.8381079653867,"prepareChip":111.50707429114932,"ttft":1.886835,"gb":21.87127847597003,"thoughtN":1221,"thoughtS":10.46487,"cycles":3201.0,"busy":329,"low":0,"longest":0,"mhz":1578,"cpuPeak":75.539612,"gpuPeak":82.614609,"tools":89.25622534751892,"seal":90.87154483795166,"sealJ":8996.785093289514,"calls":[2.208408832550049,10.441449880599976,6.926191091537476,4.841997861862183,9.131127119064331,6.521170139312744,11.45964002609253,6.897055149078369,1.1260089874267578,3.378843307495117,7.601628065109253,9.17740797996521,7.414588928222656,1.4752168655395508,0.6554911136627197,7.778313875198364],"receipts":[2.209721803665161,12.658286809921265,19.58728289604187,24.548372983932495,33.78911590576172,40.52239394187927,52.12743782997131,59.02756595611572,60.15461492538452,63.61042094230652,71.52981305122375,80.79740405082703,88.31190991401672,90.21450591087341,90.87154483795166,98.653737783432]},{"s":95.91842412948608,"j":9391.72007,"chip":5486.07339,"timed":95.915291,"prepare":8.900689840316772,"prepareJ":205.04159676162158,"prepareChip":106.56973983040689,"ttft":1.725374,"gb":21.87127822265029,"thoughtN":1221,"thoughtS":10.209416,"cycles":3201.0,"busy":319,"low":2,"longest":1,"mhz":1578,"cpuPeak":75.536896,"gpuPeak":84.068977,"tools":86.77311825752258,"seal":88.3337972164154,"sealJ":8709.021128891565,"calls":[2.031365156173706,10.132129907608032,6.737677097320557,4.724316835403442,8.947411060333252,6.368352890014648,11.178831100463867,6.731410026550293,1.1489479541778564,3.30716609954834,7.326696157455444,8.887420892715454,7.140627145767212,1.4614310264587402,0.6493349075317383,7.581139802932739],"receipts":[2.032835006713867,12.171451091766357,18.911669969558716,23.760297060012817,32.82362914085388,39.376007080078125,50.70856499671936,57.44269108772278,58.59283924102783,61.97817802429199,69.6070761680603,78.57761001586914,85.80220103263855,87.68327403068542,88.3337972164154,95.91842412948608]}],"code":[{"s":67.57433009147644,"j":6433.71802,"chip":3898.73975,"timed":67.57433,"prepare":8.870940923690796,"prepareJ":223.69281410975205,"prepareChip":115.06675756160351,"ttft":1.659441,"gb":21.25525802373886,"thoughtN":4094,"thoughtS":30.779009000000002,"cycles":3101.0,"busy":262,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.028076,"gpuPeak":78.299255,"implementation":42.939908,"block":42.939908,"blockJ":4024.448277077597},{"s":66.62171387672424,"j":6154.34784,"chip":3740.20317,"timed":66.621714,"prepare":9.829968214035034,"prepareJ":202.0111153544633,"prepareChip":98.9068648684528,"ttft":1.5492,"gb":21.25525899231434,"thoughtN":4094,"thoughtS":30.486603000000002,"cycles":3101.0,"busy":259,"low":0,"longest":0,"mhz":1578,"cpuPeak":70.55085,"gpuPeak":77.785126,"implementation":42.419084,"block":42.419084,"blockJ":3840.3338698313332}],"source":[{"s":71.00477695465088,"j":6942.33799,"chip":4215.29438,"timed":71.004777,"prepare":8.897479057312012,"prepareJ":228.84994802794927,"prepareChip":115.18844180772993,"ttft":1.628418,"gb":21.26392675936222,"thoughtN":4094,"thoughtS":33.981915,"cycles":3379.0,"busy":277,"low":0,"longest":0,"mhz":1578,"cpuPeak":74.154533,"gpuPeak":79.799446,"implementation":49.236799,"block":70.995609,"blockJ":6941.402953964417},{"s":68.93361282348633,"j":6379.7559,"chip":3898.74657,"timed":68.933613,"prepare":9.758921146392822,"prepareJ":196.70817711590945,"prepareChip":95.82538861511874,"ttft":1.501856,"gb":21.26392675936222,"thoughtN":4094,"thoughtS":32.81064000000001,"cycles":3379.0,"busy":271,"low":0,"longest":0,"mhz":1578,"cpuPeak":65.604576,"gpuPeak":77.522575,"implementation":47.66739,"block":68.924875,"blockJ":6378.919008304425}],"inventory":[{"s":81.25956606864929,"j":8019.30926,"chip":4795.61843,"timed":81.259566,"prepare":8.946194887161255,"prepareJ":233.4478195538523,"prepareChip":122.33962693069259,"ttft":1.700329,"gb":21.28022500127554,"thoughtN":8190,"thoughtS":56.175258,"cycles":3405.0,"busy":319,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.790947,"gpuPeak":82.291534,"implementation":64.102811,"block":81.244394,"blockJ":8017.691793933186},{"s":78.73003602027893,"j":7470.52411,"chip":4509.30493,"timed":78.730036,"prepare":9.798465967178345,"prepareJ":189.9798199050347,"prepareChip":95.35417875028227,"ttft":1.42202,"gb":21.28022374212742,"thoughtN":8190,"thoughtS":54.444115999999994,"cycles":3405.0,"busy":309,"low":0,"longest":0,"mhz":1578,"cpuPeak":72.444664,"gpuPeak":80.227119,"implementation":61.992797,"block":78.716439,"blockJ":7469.134632925948}],"search":[{"s":78.50548982620239,"j":7588.12304,"chip":4541.78402,"timed":78.50549,"prepare":10.434515237808228,"prepareJ":268.3456057020546,"prepareChip":117.54815394108795,"ttft":1.643245,"gb":21.268230095505714,"thoughtN":8190,"thoughtS":55.590506,"cycles":3325.0,"busy":308,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":73.289589,"gpuPeak":80.781265,"implementation":62.018741,"block":76.17882,"blockJ":7358.730211810763},{"s":75.999351978302,"j":7205.22433,"chip":4341.30533,"timed":75.999352,"prepare":9.78759503364563,"prepareJ":205.20822312386463,"prepareChip":100.43501448054792,"ttft":1.40049,"gb":21.26822939515114,"thoughtN":8190,"thoughtS":53.972858,"cycles":3325.0,"busy":298,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.342033,"gpuPeak":79.219917,"implementation":59.930439,"block":73.748357,"blockJ":6987.934733004463}],"dispatch":[{"s":63.80666494369507,"j":6025.43926,"chip":3738.65319,"timed":63.806665,"prepare":10.37976598739624,"prepareJ":241.73036781221467,"prepareChip":114.99377082804054,"ttft":1.703727,"gb":21.297864459455013,"thoughtN":8191,"thoughtS":62.090728999999996,"cycles":3345.0,"busy":248,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.495361,"gpuPeak":77.809387},{"s":61.503718852996826,"j":5850.56094,"chip":3625.53446,"timed":61.503719,"prepare":8.981953144073486,"prepareJ":200.62868041635926,"prepareChip":107.10384037348152,"ttft":1.464269,"gb":21.297863617539406,"thoughtN":8191,"thoughtS":60.031421,"cycles":3345.0,"busy":240,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":71.064812,"gpuPeak":76.966736}]}},{"id":"df_tuned","kind":"df","name":"DFlash2","label":"本地优化","format":"4 位","runs":{"reason":[{"s":58.09459900856018,"j":6023.93061,"chip":3675.91096,"timed":58.094599,"prepare":10.084675788879395,"prepareJ":250.060789128551,"prepareChip":123.16849751202912,"ttft":1.603186,"gb":21.14799820445478,"thoughtN":8191,"thoughtS":56.480503999999996,"cycles":2851.0,"busy":224,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":74.958435,"gpuPeak":79.743889},{"s":56.51079726219177,"j":5744.53128,"chip":3518.79715,"timed":56.510797,"prepare":9.227269887924194,"prepareJ":214.4523650302121,"prepareChip":108.60758448268298,"ttft":1.366382,"gb":21.147997787222266,"thoughtN":8191,"thoughtS":55.132908,"cycles":2843.0,"busy":219,"low":0,"longest":0,"mhz":1578,"cpuPeak":72.176468,"gpuPeak":80.328255}],"agent":[{"s":94.91750502586365,"j":9980.36653,"chip":5814.46811,"timed":94.914005,"prepare":8.880188941955566,"prepareJ":219.6139325238333,"prepareChip":113.54421207382231,"ttft":1.718139,"gb":21.720596816390753,"thoughtN":1221,"thoughtS":9.589082999999999,"cycles":3146.0,"busy":317,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.953766,"gpuPeak":84.622612,"tools":85.25797748565674,"seal":86.83386898040771,"sealJ":9177.627870850454,"calls":[2.0080339908599854,9.3175368309021,6.8522748947143555,4.942219018936157,8.655863046646118,6.3110878467559814,11.104454040527344,6.754739999771118,1.1472771167755127,3.478667974472046,6.7812440395355225,8.711203813552856,6.874720811843872,1.5587048530578613,0.7599492073059082,8.079815864562988],"receipts":[2.0091288089752197,11.331645727157593,18.18634295463562,23.24760389328003,32.016148805618286,38.511024951934814,49.75883197784424,56.517897844314575,57.68042206764221,61.2365837097168,68.32001304626465,77.12000489234924,84.08441495895386,86.07269787788391,86.83386898040771,94.91750502586365]},{"s":93.15915012359619,"j":9630.92285,"chip":5617.45711,"timed":93.154608,"prepare":8.94179368019104,"prepareJ":189.33628744879235,"prepareChip":99.58511100553683,"ttft":1.766924,"gb":21.705274423584342,"thoughtN":1221,"thoughtS":9.362767,"cycles":3131.0,"busy":306,"low":1,"longest":1,"mhz":1578.0,"cpuPeak":78.193451,"gpuPeak":85.623306,"tools":83.69538235664368,"seal":85.25238013267517,"sealJ":8863.169452580818,"calls":[2.061589002609253,9.444391965866089,6.763525009155273,4.8466880321502686,8.503745079040527,6.201961994171143,10.849042177200317,6.620672941207886,1.0958178043365479,3.3921267986297607,6.559356927871704,8.43473196029663,6.6941187381744385,1.5017008781433105,0.7259130477905273,7.901881217956543],"receipts":[2.0629842281341553,11.51316213607788,18.279232025146484,23.237391233444214,31.863254070281982,38.250664949417114,49.26517128944397,55.88882827758789,56.98558521270752,60.45786118507385,67.3185830116272,75.83680200576782,82.60965204238892,84.525141954422,85.25238013267517,93.15915012359619]}],"code":[{"s":61.80707812309265,"j":6460.34266,"chip":3925.46944,"timed":61.807078,"prepare":9.156056880950928,"prepareJ":228.63181581064345,"prepareChip":117.88711310147119,"ttft":1.671684,"gb":21.147996118292212,"thoughtN":4094,"thoughtS":28.411744000000002,"cycles":2930.0,"busy":240,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":76.858696,"gpuPeak":82.518562,"implementation":39.398445,"block":39.398445,"blockJ":4009.3568664457553},{"s":60.467029094696045,"j":6135.60035,"chip":3756.33083,"timed":60.467029,"prepare":8.879002094268799,"prepareJ":191.99711996980494,"prepareChip":98.84745617995144,"ttft":1.565656,"gb":21.147997794672847,"thoughtN":4094,"thoughtS":27.902407,"cycles":2937.0,"busy":235,"low":0,"longest":0,"mhz":1578,"cpuPeak":66.523468,"gpuPeak":81.234947,"implementation":38.589215,"block":38.589215,"blockJ":3826.6046483132222}],"source":[{"s":64.3603937625885,"j":6701.3837,"chip":4084.85816,"timed":64.360394,"prepare":9.179737091064453,"prepareJ":228.92000001934497,"prepareChip":117.55834235219578,"ttft":1.583249,"gb":21.156894018873572,"thoughtN":4094,"thoughtS":31.861786,"cycles":3117.0,"busy":251,"low":0,"longest":0,"mhz":1578,"cpuPeak":77.647934,"gpuPeak":83.293579,"implementation":45.509528,"block":64.351534,"blockJ":6700.407516912893},{"s":62.41146492958069,"j":6336.90564,"chip":3887.51354,"timed":62.411465,"prepare":10.019784927368164,"prepareJ":207.98570242774318,"prepareChip":102.20377593459298,"ttft":1.368273,"gb":21.156894443556666,"thoughtN":4094,"thoughtS":30.821166,"cycles":3106.0,"busy":243,"low":1,"longest":1,"mhz":1578,"cpuPeak":71.396698,"gpuPeak":82.069801,"implementation":43.969731,"block":62.404588,"blockJ":6336.165210936491}],"inventory":[{"s":75.66698694229126,"j":8100.71421,"chip":4877.60457,"timed":75.666987,"prepare":10.122310161590576,"prepareJ":235.9860294752915,"prepareChip":122.54193292626738,"ttft":1.560899,"gb":21.173648765310645,"thoughtN":8190,"thoughtS":52.631411,"cycles":3380.0,"busy":297,"low":0,"longest":0,"mhz":1578,"cpuPeak":81.481735,"gpuPeak":86.35247,"implementation":60.071372,"block":75.654823,"blockJ":8099.325497856322},{"s":74.3357310295105,"j":7707.27975,"chip":4657.46285,"timed":74.335731,"prepare":10.05690598487854,"prepareJ":192.26493065970413,"prepareChip":101.06553569783573,"ttft":1.610207,"gb":21.173650858923793,"thoughtN":8190,"thoughtS":51.577078,"cycles":3375.0,"busy":290,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":72.429436,"gpuPeak":84.170807,"implementation":58.954627,"block":74.32423,"blockJ":7705.999643231416}],"search":[{"s":74.08300495147705,"j":7926.80549,"chip":4779.37239,"timed":74.083005,"prepare":10.61703896522522,"prepareJ":258.25545707588003,"prepareChip":127.08508257047913,"ttft":1.576443,"gb":21.16134994290769,"thoughtN":8190,"thoughtS":52.656179,"cycles":3412.0,"busy":290,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":77.914558,"gpuPeak":85.235695,"implementation":58.906261,"block":71.861933,"blockJ":7678.881738254156},{"s":72.39282011985779,"j":7633.06387,"chip":4626.61362,"timed":72.39282,"prepare":9.214185953140259,"prepareJ":205.7232954516282,"prepareChip":106.67068097440648,"ttft":1.60224,"gb":21.161350360140204,"thoughtN":8190,"thoughtS":51.298514,"cycles":3416.0,"busy":281,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.748894,"gpuPeak":84.196693,"implementation":57.516462,"block":70.192772,"blockJ":7391.452288237264}],"dispatch":[{"s":60.60671305656433,"j":6062.75905,"chip":3747.88879,"timed":60.606713,"prepare":10.082244873046875,"prepareJ":214.14336517472293,"prepareChip":109.00296075630187,"ttft":1.651989,"gb":21.170404067263007,"thoughtN":8191,"thoughtS":58.943837,"cycles":3163.0,"busy":236,"low":2,"longest":1,"mhz":1578.0,"cpuPeak":72.149483,"gpuPeak":80.620384},{"s":60.49777913093567,"j":6187.63897,"chip":3817.35987,"timed":60.497779,"prepare":10.602691888809204,"prepareJ":235.5005583152314,"prepareChip":116.92512147988343,"ttft":1.543847,"gb":21.19182395003736,"thoughtN":8191,"thoughtS":58.941978,"cycles":3146.0,"busy":235,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.883377,"gpuPeak":81.88549}]}},{"id":"dual_tuned","kind":"dual","name":"双驻留","label":"本地优化","format":"4 位","runs":{"reason":[{"s":58.07643389701843,"j":6025.33312,"chip":3665.12041,"timed":58.076434,"prepare":9.149378061294556,"prepareJ":231.03818176224152,"prepareChip":121.19986431380008,"ttft":1.640205,"gb":21.658260837197304,"thoughtN":8191,"thoughtS":56.425017,"cycles":2845.0,"busy":226,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":75.269028,"gpuPeak":80.129974,"moves":[[1,64,"mtp",0.7375,0.75,111.77,0.0,0,"sample"],[1,2688,"df",0.62766,0.7375,106.74,111.77,11,"acceptance"]],"heads":{"df":[2624,4940,6437],"mtp":[188,255,334]}},{"s":57.055484771728516,"j":5762.81079,"chip":3537.64902,"timed":57.055485,"prepare":10.218891143798828,"prepareJ":211.49460833601526,"prepareChip":104.95000739209107,"ttft":1.450769,"gb":21.658260837197304,"thoughtN":8191,"thoughtS":55.593517,"cycles":2863.0,"busy":221,"low":0,"longest":0,"mhz":1578,"cpuPeak":66.533844,"gpuPeak":80.443794,"moves":[[1,64,"mtp",0.7375,0.75,106.71,0.0,0,"sample"]],"heads":{"df":[2765,5113,6670],"mtp":[64,60,84]}}],"agent":[{"s":95.87375283241272,"j":9636.99305,"chip":5595.48261,"timed":95.870694,"prepare":9.98239803314209,"prepareJ":263.3598361835396,"prepareChip":126.05654540366744,"ttft":1.559323,"gb":22.29691656306386,"thoughtN":1221,"thoughtS":9.731732,"cycles":3084.0,"busy":318,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":73.525581,"gpuPeak":80.230324,"tools":86.46066403388977,"seal":88.14007711410522,"sealJ":8924.919493650787,"calls":[1.8610002994537354,9.820237159729004,6.740634918212891,4.848600149154663,9.112595319747925,6.668519973754883,11.267756700515747,6.882683038711548,1.1282329559326172,3.389969825744629,6.762746095657349,9.010389804840088,6.858680963516235,1.44852876663208,0.660088062286377,7.730311870574951],"receipts":[1.8624622821807861,11.687198162078857,18.430557250976562,23.40137219429016,32.62483620643616,39.53362512588501,51.01829409599304,57.90433621406555,59.0335431098938,62.49921011924744,69.56896710395813,78.66900706291199,85.60340404510498,87.47883915901184,88.14007711410522,95.87375283241272],"moves":[[2,72,"mtp",0.77907,0.75,127.8,0.0,0,"sample"],[2,271,"df",0.77778,0.75,156.26,0.0,33,"sample"],[3,110,"mtp",0.84932,0.75,154.53,0.0,0,"phase"],[5,73,"mtp",0.9171,0.75,173.98,0.0,0,"phase"],[5,161,"df",0.81333,0.9171,159.89,173.98,44,"acceptance"],[7,65,"mtp",0.90972,0.75,147.85,0.0,0,"phase"],[7,129,"df",0.71304,0.90972,132.14,147.85,186,"acceptance"],[8,65,"mtp",0.87845,0.75,158.39,0.0,0,"phase"],[8,193,"df",0.79412,0.87845,152.15,158.39,186,"acceptance"],[11,65,"mtp",0.84663,0.75,152.59,0.0,0,"phase"],[12,64,"mtp",0.75455,0.75,126.25,0.0,0,"sample"],[12,168,"df",0.68421,0.75455,120.06,126.25,47,"acceptance"],[13,65,"mtp",0.82759,0.75,142.28,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,154.54,0.0,0,"phase"],[16,129,"df",0.63,0.90066,118.88,154.54,149,"acceptance"]],"heads":{"df":[1040,2609,3153],"mtp":[1556,3736,4255]}},{"s":94.16265392303467,"j":9232.49167,"chip":5376.89327,"timed":94.158309,"prepare":9.824177980422974,"prepareJ":196.45244127035585,"prepareChip":95.987750970047,"ttft":1.748818,"gb":22.286289298906922,"thoughtN":1221,"thoughtS":9.540583999999999,"cycles":3087.0,"busy":309,"low":1,"longest":1,"mhz":1578,"cpuPeak":77.047073,"gpuPeak":84.164032,"tools":85.09843254089355,"seal":86.59932708740234,"sealJ":8544.078021821355,"calls":[2.0460782051086426,9.71782398223877,6.640939950942993,4.760833024978638,8.931535959243774,6.582186937332153,11.096012830734253,6.734264850616455,1.111063003540039,3.340451955795288,6.642630100250244,8.802992820739746,6.609894037246704,1.4316270351409912,0.6500978469848633,7.558662176132202],"receipts":[2.04738712310791,11.769952058792114,18.41362714767456,23.291455030441284,32.33283090591431,39.096076011657715,50.341052293777466,57.07847714424133,58.190484046936035,61.60238528251648,68.53292202949524,77.42108798027039,84.1046531200409,85.94768714904785,86.59932708740234,94.16265392303467],"moves":[[2,72,"mtp",0.77907,0.75,132.37,0.0,0,"sample"],[2,271,"df",0.77564,0.75,159.42,0.0,28,"sample"],[3,110,"mtp",0.84932,0.75,158.02,0.0,0,"phase"],[5,73,"mtp",0.9171,0.75,176.63,0.0,0,"phase"],[5,137,"df",0.82278,0.9171,169.84,176.63,237,"acceptance"],[7,65,"mtp",0.90972,0.75,151.19,0.0,0,"phase"],[7,129,"df",0.71304,0.90972,133.14,151.19,186,"acceptance"],[8,65,"mtp",0.87845,0.75,161.84,0.0,0,"phase"],[8,193,"df",0.80292,0.87845,154.38,161.84,187,"acceptance"],[11,65,"mtp",0.84663,0.75,156.05,0.0,0,"phase"],[12,64,"mtp",0.75455,0.75,128.95,0.0,0,"sample"],[12,176,"df",0.67033,0.75455,120.23,128.95,55,"acceptance"],[13,65,"mtp",0.82759,0.75,145.01,0.0,0,"phase"],[16,65,"mtp",0.90066,0.75,155.32,0.0,0,"phase"],[16,129,"df",0.63636,0.90066,121.98,155.32,149,"acceptance"]],"heads":{"df":[1020,2569,3097],"mtp":[1579,3773,4297]}}],"code":[{"s":64.92619299888611,"j":6600.67983,"chip":3999.15867,"timed":64.926193,"prepare":9.30276107788086,"prepareJ":236.46171675435903,"prepareChip":123.90902368238,"ttft":1.696734,"gb":21.658260002732277,"thoughtN":4094,"thoughtS":28.868009,"cycles":2944.0,"busy":251,"low":0,"longest":0,"mhz":1578,"cpuPeak":76.343887,"gpuPeak":81.598816,"implementation":40.011292,"block":40.011292,"blockJ":4078.675095196571,"moves":[[1,64,"mtp",0.7375,0.75,103.72,0.0,0,"sample"],[1,1858,"df",0.76724,0.75,137.8,0.0,120,"sample"],[1,1930,"mtp",0.71171,0.76724,116.83,137.8,0,"acceptance"],[1,2010,"df",0.62264,0.71171,111.26,116.83,203,"acceptance"]],"heads":{"df":[1874,4143,5144],"mtp":[1028,2157,2652]}},{"s":62.5742552280426,"j":6189.25239,"chip":3761.35879,"timed":62.574255,"prepare":10.109824895858765,"prepareJ":202.7052460344296,"prepareChip":101.86744672238608,"ttft":1.530322,"gb":21.658261120319366,"thoughtN":4094,"thoughtS":27.674874000000003,"cycles":2947.0,"busy":242,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":71.662979,"gpuPeak":80.105339,"implementation":38.436761,"block":38.436761,"blockJ":3828.6749496121956,"moves":[[1,64,"mtp",0.7375,0.75,114.09,0.0,0,"sample"],[1,1859,"df",0.75,0.75,136.77,0.0,113,"sample"],[1,1947,"mtp",0.68571,0.75,120.91,136.77,0,"acceptance"],[1,2115,"df",0.59551,0.68571,113.4,120.91,176,"acceptance"]],"heads":{"df":[1963,4279,5332],"mtp":[942,2020,2481]}}],"source":[{"s":70.18000912666321,"j":6742.77485,"chip":4101.06743,"timed":70.180009,"prepare":10.67681884765625,"prepareJ":254.99756131140816,"prepareChip":126.05339792578673,"ttft":1.634439,"gb":21.667156659066677,"thoughtN":4094,"thoughtS":33.719924999999996,"cycles":3315.0,"busy":274,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":71.203537,"gpuPeak":78.359367,"implementation":48.462135,"block":70.171697,"blockJ":6741.96569772645,"moves":[[1,80,"mtp",0.73494,0.75,117.34,0.0,0,"sample"],[1,288,"df",0.59524,0.73494,109.29,117.34,225,"acceptance"],[1,1942,"mtp",0.91579,0.75,174.8,0.0,0,"phase"],[1,2102,"df",0.79861,0.91579,158.99,174.8,169,"acceptance"]],"heads":{"df":[368,782,974],"mtp":[2920,5556,6705]}},{"s":68.69312286376953,"j":6401.99758,"chip":3924.4227,"timed":68.693123,"prepare":10.130835056304932,"prepareJ":205.41087427582477,"prepareChip":98.90974197005055,"ttft":1.610607,"gb":21.667157903313637,"thoughtN":4094,"thoughtS":32.867391,"cycles":3310.0,"busy":267,"low":0,"longest":0,"mhz":1578,"cpuPeak":73.807762,"gpuPeak":77.617188,"implementation":47.357617,"block":68.684648,"blockJ":6401.189466482205,"moves":[[1,80,"mtp",0.73494,0.75,120.57,0.0,0,"sample"],[1,288,"df",0.61176,0.73494,115.21,120.57,222,"acceptance"],[1,1932,"mtp",0.91753,0.75,180.4,0.0,0,"phase"],[1,2092,"df",0.8227,0.91753,166.32,180.4,169,"acceptance"]],"heads":{"df":[368,790,983],"mtp":[2915,5553,6704]}}],"inventory":[{"s":79.56117296218872,"j":8057.94444,"chip":4852.09653,"timed":79.561173,"prepare":9.107134342193604,"prepareJ":228.63483914195206,"prepareChip":118.86738541704561,"ttft":1.671405,"gb":21.70569929294288,"thoughtN":8190,"thoughtS":55.93122,"cycles":3452.0,"busy":308,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":79.393982,"gpuPeak":84.836876,"implementation":63.752449,"block":79.544375,"blockJ":8055.986545467425,"moves":[[1,112,"mtp",0.7757,0.75,130.75,0.0,0,"sample"],[1,232,"df",0.67347,0.7757,120.65,130.75,44,"acceptance"],[1,2587,"mtp",0.89241,0.75,155.91,0.0,0,"phase"]],"heads":{"df":[672,2772,3011],"mtp":[2467,5091,5990]}},{"s":77.80200672149658,"j":7519.31696,"chip":4563.70051,"timed":77.802007,"prepare":10.030717372894287,"prepareJ":200.7809410986009,"prepareChip":98.97710387472534,"ttft":1.566117,"gb":21.705627037212253,"thoughtN":8190,"thoughtS":54.735668000000004,"cycles":3454.0,"busy":301,"low":0,"longest":0,"mhz":1578,"cpuPeak":68.639,"gpuPeak":82.669746,"implementation":62.356644,"block":77.791966,"blockJ":7518.202297313363,"moves":[[1,112,"mtp",0.7757,0.75,132.8,0.0,0,"sample"],[1,232,"df",0.67347,0.7757,126.23,132.8,44,"acceptance"],[1,2587,"mtp",0.89241,0.75,158.3,0.0,0,"phase"]],"heads":{"df":[673,2770,3003],"mtp":[2467,5091,5990]}}],"search":[{"s":77.0430977344513,"j":7641.55811,"chip":4588.19966,"timed":77.043098,"prepare":10.65085506439209,"prepareJ":249.87214356715793,"prepareChip":120.3996976655192,"ttft":1.561306,"gb":21.731059290468693,"thoughtN":8190,"thoughtS":55.378909,"cycles":3333.0,"busy":301,"low":0,"longest":0,"mhz":1578,"cpuPeak":75.692101,"gpuPeak":82.849808,"implementation":61.832454,"block":74.836163,"blockJ":7398.741008199371,"moves":[[1,80,"mtp",0.76531,0.75,129.0,0.0,0,"sample"],[1,312,"df",0.66038,0.76531,116.68,129.0,230,"acceptance"],[1,2594,"mtp",0.89266,0.75,154.71,0.0,0,"phase"],[1,3106,"df",0.77236,0.89266,144.25,154.71,108,"acceptance"]],"heads":{"df":[744,2306,2635],"mtp":[2415,5507,6506]}},{"s":75.05385375022888,"j":7285.1216,"chip":4397.39955,"timed":75.053854,"prepare":10.122056007385254,"prepareJ":208.55769488900057,"prepareChip":102.5313018118558,"ttft":1.486407,"gb":21.720299005508423,"thoughtN":8190,"thoughtS":53.894285,"cycles":3332.0,"busy":291,"low":0,"longest":0,"mhz":1578,"cpuPeak":68.03318,"gpuPeak":81.28466,"implementation":59.990319,"block":72.907889,"blockJ":7054.338484494362,"moves":[[1,80,"mtp",0.76531,0.75,130.41,0.0,0,"sample"],[1,312,"df",0.66346,0.76531,119.95,130.41,224,"acceptance"],[1,2594,"mtp",0.89266,0.75,157.66,0.0,0,"phase"],[1,3106,"df",0.7686,0.89266,143.1,157.66,116,"acceptance"]],"heads":{"df":[744,2309,2644],"mtp":[2415,5504,6505]}}],"dispatch":[{"s":63.88273477554321,"j":6042.0524,"chip":3741.17782,"timed":63.882735,"prepare":10.622091054916382,"prepareJ":251.17732239213038,"prepareChip":123.18258629869507,"ttft":1.659396,"gb":21.702088251709938,"thoughtN":8191,"thoughtS":62.211736,"cycles":3323.0,"busy":250,"low":0,"longest":0,"mhz":1578.0,"cpuPeak":73.216843,"gpuPeak":77.479179,"moves":[[1,64,"mtp",0.69231,0.75,114.25,0.0,0,"sample"],[1,288,"df",0.58621,0.69231,106.58,114.25,107,"acceptance"]],"heads":{"df":[224,381,514],"mtp":[3077,4409,5434]}},{"s":61.46748995780945,"j":5801.42271,"chip":3592.24018,"timed":61.46749,"prepare":10.582194805145264,"prepareJ":239.02187825936522,"prepareChip":113.6016817348332,"ttft":1.509935,"gb":21.702086456120014,"thoughtN":8191,"thoughtS":59.94588,"cycles":3321.0,"busy":239,"low":0,"longest":0,"mhz":1578,"cpuPeak":67.718056,"gpuPeak":76.522339,"moves":[[1,64,"mtp",0.69231,0.75,119.56,0.0,0,"sample"],[1,280,"df",0.61176,0.69231,111.69,119.56,93,"acceptance"]],"heads":{"df":[216,375,495],"mtp":[3083,4415,5440]}}]}}],"jobs":[{"id":"reason","name":"8K 思考","n":8192,"thought":8192,"checks":"达到输出上限，未判最终答案"},{"id":"agent","name":"工具流程","n":15117,"thought":1227,"checks":"15 次调用 · 5 个模块 · 已封存"},{"id":"code","name":"综合代码","n":9459,"thought":4095,"checks":"外部接口 5/7 · 未提供具名测试"},{"id":"source","name":"排班源码","n":9726,"thought":4095,"checks":"外部接口 4/7 · 57 个具名测试，自测未通过"},{"id":"inventory","name":"库存对账","n":13013,"thought":8191,"checks":"外部接口 4/4 · 42 个具名测试，自测未通过"},{"id":"search","name":"多语言检索","n":12074,"thought":8191,"checks":"外部接口 5/5 · 43 个具名测试，自测未通过"},{"id":"dispatch","name":"排程推演","n":8192,"thought":8192,"checks":"达到输出上限，未判最终答案"}],"actions":["read_project","stage_module","stage_module","stage_module","stage_module","stage_module","stage_module","stage_module","read_project","stage_module","stage_module","stage_module","stage_module","verify_project","seal_workspace","最终报告"],"services":112,"requests":352,"tokens":1212368}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const results = JSON.parse(byId("measurements").textContent);
+const {modes,jobs} = results;
+const lookup = Object.fromEntries(modes.map(m => [m.id,m]));
+const flow = [
+    ["mtp_adaptive",null,"mtp_tuned"],
+    ["df_adaptive","df_quantized","df_tuned"],
+    ["dual_phase","dual_quantized","dual_tuned"]
+];
+const released = flow.map(row => lookup[row[2]]);
+const original = flow.flatMap(row => row.filter(Boolean).map(k => lookup[k]));
+const displayOrder = [...released,...modes.filter(m => !released.includes(m))];
+const presets = [
+    ["思考、工具、代码",["reason","agent","code"]],
+    ["原五项",["reason","agent","code","source","inventory"]],
+    ["两项新题",["search","dispatch"]],
+    ["全部七项",jobs.map(j => j.id)]
+];
+const plus = (a,b) => a+b;
+const mean = xs => xs.reduce(plus,0)/xs.length;
+const format = (x,n=2) => Number.isFinite(x) ? x.toLocaleString("zh-CN",{minimumFractionDigits:n,maximumFractionDigits:n}) : "—";
+const sign = (x,n=2) => Math.abs(x)<.5*10**(-n) ? format(0,n) : (x>0?"+":"−")+format(Math.abs(x),n);
+const direction = (x,n=2) => Math.abs(x)<.5*10**(-n) ? "dim" : x>0?"pos":"neg";
+const pct = (x,n=2) => sign(x,n)+"%";
+const factor = (a,b) => 100*(a/b-1);
+const change = (x,n=2) => cell(pct(x,n),direction(x,n));
+function element(tag,text,cls) {
+    const node=document.createElement(tag);
+    if(text!==undefined) node.textContent=text;
+    if(cls) node.className=cls;
+    return node;
+}
+function cell(value,cls=""){
+    const td=element("td",undefined,cls);
+    if(typeof value==="object") td.append(value);
+    else td.textContent=value;
+    return td;
+}
+function line(body,cells,cls=""){
+    const tr=element("tr",undefined,cls);
+    tr.append(...cells.map(v=>typeof v==="object"?v:cell(v)));
+    body.append(tr);
+}
+function choices(node,options,value){
+    for(const [id,name] of options){
+        const opt=element("option",name); opt.value=id; node.append(opt);
+    }
+    node.value=value;
+}
+const order = () => byId("order").value==="both" ? [0,1] : [Number(byId("order").value)];
+const start = () => byId("start").checked ? 1 : 0;
+const runName = m => m.name+" · "+m.label;
+const coldS = r => start()*r.prepare;
+const coldJ = r => start()*r.prepareJ;
+function combine(mode,counts,rounds=order(),include=start()){
+    let n=0,s=0,j=0,chip=0,clock=0,gb=0,first=0,tn=0,ts=0,count=0,deliveryS=0,deliveryJ=0;
+    for(let q=0;q<jobs.length;q++){
+        const repeats=counts[q];
+        if(!repeats) continue;
+        const job=jobs[q];
+        n+=repeats*job.n;
+        count+=repeats;
+        for(const i of rounds){
+            const r=mode.runs[job.id][i];
+            const c=repeats/rounds.length;
+            deliveryS+=c*((r.seal??r.block??r.s)+include*r.prepare);
+            deliveryJ+=c*((r.sealJ??r.blockJ??r.j)+include*r.prepareJ);
+            s+=c*(r.s+include*r.prepare);
+            j+=c*(r.j+include*r.prepareJ);
+            chip+=c*(r.chip+include*r.prepareChip);
+            clock+=c*(r.timed+include*r.prepare);
+            first+=c*(r.ttft+include*r.prepare);
+            gb=Math.max(gb,r.gb);
+            tn+=c*r.thoughtN;
+            ts+=c*r.thoughtS;
+        }
+    }
+    return {id:mode.id,mode,n,s,j,chip,gb,count,deliveryS,deliveryJ,first:first/count,speed:n/s,w:j/clock,jk:j*1000/n,think:ts?tn/ts:null};
+}
+const modeOptions=displayOrder.map(m => [m.id,runName(m)]);
+const jobOptions=jobs.map(j=>[j.id,j.name]);
+const metrics=["方案","交付 s","交付 J","全程 tok/s","全程 s","全程 J","J / 千 token","均功率 W","首词 s","峰值 GiB"];
+for(const [i,text] of metrics.entries()){
+    const h=element("th",text,i===3?"rate":"");
+    h.setAttribute("scope","col");
+    byId("resultHead").append(h);
+}
+choices(byId("candidate"),modeOptions,"df_tuned");
+choices(byId("reference"),modeOptions,"dual_tuned");
+choices(byId("milestone"),jobOptions,"agent");
+choices(byId("traceMode"),modeOptions.filter(([id])=>id.startsWith("dual_")),"dual_tuned");
+choices(byId("traceTask"),jobOptions,"agent");
+
+function reportTotals(weights,base){
+    const selected=byId("controls").checked?original:released;
+    const rows=selected.map(m=>base[m.id]);
+    const best=Math.max(...rows.map(r=>r.speed));
+    const cheapest=Math.min(...rows.map(r=>r.j));
+    const earliest=Math.min(...rows.map(r=>r.deliveryS));
+    const energy=Math.min(...rows.map(r=>r.deliveryJ));
+    const champion=rows.find(r=>r.deliveryS===earliest);
+    const efficient=rows.find(r=>r.deliveryJ===energy);
+    byId("total").textContent=format(champion.count,0)+" 项 · "+format(champion.n,0)+" token · "+(start()?"每项独立启动":"已载入服务");
+    const shortName=m=>byId("controls").checked?runName(m):m.name;
+    const both=order().length===2;
+    const highlight=(title,winner,amount)=>{
+        const text=element("span");
+        text.append(element("small",title),element("b",shortName(winner.mode)+" "+amount));
+        return text;
+    };
+    byId("headline").replaceChildren(highlight("最早交付",champion,format(earliest)+" s"),highlight("交付能耗最低",efficient,format(energy,0)+" J"));
+    const notes=[];
+    if(both){
+        const pairs=order().map(i=>selected.map(mode=>combine(mode,weights,[i])));
+        for(const [metric,title] of [["deliveryS","交付最快"],["deliveryJ","交付能耗最低"]]){
+            const [a,b]=pairs.map(values=>values.reduce((x,y)=>x[metric]<=y[metric]?x:y));
+            if(a.id!==b.id)notes.push(title+"的方案随顺序变化，首轮为 "+shortName(a.mode)+"，反向为 "+shortName(b.mode)+"。");
+        }
+    }
+    const target=byId("totals");target.replaceChildren();
+    target.className=byId("controls").checked?"":"released";
+    for(const x of rows){
+        const title=cell(x.mode.name,"colname");
+        title.append(element("small",x.mode.label+" · "+x.mode.format));
+        const track=element("div",undefined,"track");
+        track.setAttribute("aria-hidden","true");
+        const mark=element("i");mark.style.width=(100*x.speed/best)+"%";track.append(mark);
+        const bar=element("div",undefined,"barline");bar.append(track,element("span",format(x.speed)));
+        const values=[title,cell(format(x.deliveryS),x.deliveryS===earliest?"best":""),cell(format(x.deliveryJ,0),x.deliveryJ===energy?"best":""),cell(bar,"rate"+(x.speed===best?" best":"")),cell(format(x.s)),cell(format(x.j,0),x.j===cheapest?"best":""),cell(format(x.jk,1)),cell(format(x.w,1)),cell(format(x.first)),cell(format(x.gb))];
+        values.forEach((v,i)=>v.setAttribute("data-metric",metrics[i]));
+        line(target,values,
+          x.id.endsWith("_tuned")?"local":x.id.endsWith("_quantized")?"matched":"");
+    }
+    byId("allocation").textContent=notes.join("")+"交付计到工具封存回执或主代码块结束。思考与排程取实测窗口结束，可能已达上限。交付时刻不代表答对。全程包含后续解释和报告，吞吐按总输出量除以总时间。整机能耗按实测功率积分，包含工具等待与后台活动。首词为首请求加权均值，内存为最高 MLX 分配峰值。"+
+        (start()?"每次启动从服务进程创建算起，含一次相同的短预热。":"启动和短预热不计入任务，首次使用时的 ANE 程序准备计入。");
+    const parts=byId("attribution");parts.replaceChildren();
+    for(const [old,quant,next] of flow){
+        const a=base[old], b=base[quant]||a, c=base[next];
+        line(parts,[cell(c.mode.name,"colname"),format(a.speed),quant?format(b.speed):"—",format(c.speed),quant?change(factor(b.speed,a.speed)):"—",change(factor(c.speed,b.speed)),change(factor(c.speed,a.speed)),change(100*(1-c.j/a.j))]);
+    }
+}
+function effect(text,value,note,signal){
+    const div=element("div",undefined,"effect");
+    div.append(element("h3",text),element("strong",value,direction(signal)),element("p",note));
+    return div;
+}
+function comparePair(a,b,base){
+    const tile=byId("pairSummary");
+    tile.replaceChildren();
+    if(base){
+        const x=base[a.id],y=base[b.id];
+        tile.append(
+            effect("所选工作量的吞吐变化",pct(factor(x.speed,y.speed)),format(x.speed)+" / "+format(y.speed)+" tok/s",factor(x.speed,y.speed)),
+            effect("节省时间",sign(y.s-x.s)+" s",format(x.s)+" / "+format(y.s)+" s",y.s-x.s),
+            effect("整机节省",sign(y.j-x.j,0)+" J",format(x.j,0)+" / "+format(y.j,0)+" J",Math.round(y.j-x.j))
+        );
+    }
+    const body=byId("taskRows");body.replaceChildren();
+    for(const job of jobs){
+        const mask=jobs.map(v=>+(v===job));
+        const left=combine(a,mask),right=combine(b,mask);
+        const name=cell(job.name,"colname");name.append(element("small",format(job.n,0)+" token"));
+        line(body,[name,format(left.s),format(right.s),change(factor(left.speed,right.speed)),format(left.think)+" / "+format(right.think),cell(sign(right.j-left.j,1),direction(right.j-left.j,1)),cell(sign(right.chip-left.chip,1),direction(right.chip-left.chip,1))]);
+    }
+}
+function milestone(a,b){
+    const job=jobs.find(x=>x.id===byId("milestone").value);
+    const first=a.runs[job.id][0];
+    const body=byId("deliveryRows");body.replaceChildren();
+    byId("jobNote").textContent=job.checks+"　·　"+format(job.thought,0)+" 个明文思考 token";
+    function step(label,fn,unit,n=2){
+        const [x,y]=[a,b].map(mode=>mean(order().map(i=>fn(mode.runs[job.id][i]))));
+        line(body,[label,format(x,n)+" "+unit,format(y,n)+" "+unit,cell(sign(y-x,n)+" "+unit,direction(y-x,n))]);
+    }
+    step("首词",r=>coldS(r)+r.ttft,"s");
+    if(job.id==="agent"){
+        step("首次工具回执",r=>coldS(r)+r.receipts[0],"s");
+        step("15 次模型响应合计",r=>r.tools,"s");
+        step("收到封存回执",r=>coldS(r)+r.seal,"s");
+        step("封存前整机能量",r=>coldJ(r)+r.sealJ,"J",1);
+        step("封存后的最终报告",r=>r.s-r.seal,"s");
+    }
+    if(first.block!==undefined){
+        step("最后一个所需函数",r=>coldS(r)+r.implementation,"s");
+        step("完整代码块",r=>coldS(r)+r.block,"s");
+        step("代码块交齐时的整机能量",r=>coldJ(r)+r.blockJ,"J",1);
+        step("代码块之后",r=>r.s-r.block,"s");
+    }
+    step("完整请求与操作",r=>coldS(r)+r.s,"s");
+    step("整机能量",r=>coldJ(r)+r.j,"J",1);
+    step("主干验证",r=>r.cycles,"轮",1);
+}
+function turns(a,b){
+    const metric=byId("turnMode").value;
+    const gaps=results.actions.map((name,j)=>{
+        const [x,y]=[a,b].map(m=>mean(order().map(i=>{
+            const run=m.runs.agent[i];
+            return run[metric][j]+(metric==="receipts"?coldS(run):0);
+        })));
+        return {name,x,y,gap:y-x};
+    });
+    const span=Math.max(.01,...gaps.map(g=>Math.abs(g.gap)));
+    const block=byId("turns");block.replaceChildren();
+    byId("receiptTitle").textContent=runName(a)+" 相对 "+runName(b)+"，以秒计";
+    for(const [index,g] of gaps.entries()){
+        const item=element("div",undefined,"turn");
+        const strip=element("div",undefined,"diffTrack");
+        const mark=element("i",undefined,g.gap<0?"delay":"");
+        const length=50*Math.abs(g.gap)/span;
+        mark.style.left=(g.gap<0?50-length:50)+"%";mark.style.width=length+"%";
+        strip.append(mark);
+        const name=String(index+1).padStart(2,"0")+"  "+g.name;
+        const difference=Math.abs(g.gap)<.005?"用时相同":(g.gap>0?"候选提前 ":"候选延后 ")+format(Math.abs(g.gap))+" 秒";
+        item.setAttribute("aria-label",name+"，候选 "+format(g.x)+" 秒，参照 "+format(g.y)+" 秒，"+difference);
+        item.append(element("span",name),element("span",format(g.x)+" / "+format(g.y),"pairTimes"),strip,element("span",sign(g.gap)+" s",direction(g.gap)));
+        block.append(item);
+    }
+}
+function switches(){
+    const mode=lookup[byId("traceMode").value];
+    const event=mode.runs[byId("traceTask").value][Number(byId("traceOrder").value)];
+    const body=byId("switches");body.replaceChildren();
+    const summary=byId("traceStats");summary.replaceChildren();
+    for(const key of ["mtp","df"]){
+        const [count,good,tried]=event.heads[key];
+        const title=key==="mtp"?"MTP":"DFlash2";
+        summary.append(element("span",title+" · "+format(count,0)+" 轮 · "+(tried?format(100*good/tried,1)+"% 接受":"无已判定位置"),"tag"));
+    }
+    summary.append(element("span","切换 "+format(event.moves.length,0)+" 次","tag"));
+    const why={sample:"首次试用",phase:"进入正文",acceptance:"近期表现"};
+    for(const [turn,step,head,ratio,rival,speed,alternative,pending,trigger] of event.moves){
+        line(body,[format(turn,0),format(step,0),head==="mtp"?"MTP → DFlash2":"DFlash2 → MTP",format(ratio*100,1)+"%",alternative?format(rival*100,1)+"%":"—",format(speed),alternative?format(alternative):"—",why[trigger]||trigger]);
+    }
+    if(!event.moves.length){
+        const td=cell("这次请求没有切换");td.colSpan=8;line(body,[td]);
+    }
+}
+const counts=[];
+const buttons=[];
+function refresh(){
+    const weights=counts.map(input=>input.valueAsNumber);
+    const valid=weights.map(n=>Number.isInteger(n)&&n>=0&&n<=100);
+    counts.forEach((field,i)=>field.setAttribute("aria-invalid",String(!valid[i])));
+    const ok=valid.every(Boolean)&&weights.some(n=>n>0);
+    byId("message").textContent=!valid.every(Boolean)?"请输入 0 到 100 的整数。":!ok?"请至少保留一项任务。":"";
+    byId("aggregation").hidden=!ok;
+    for(const [btn,values] of buttons)btn.setAttribute("aria-pressed",String(values.every((n,i)=>n===weights[i])));
+    const base=ok?Object.fromEntries(modes.map(m=>[m.id,combine(m,weights)])):null;
+    if(ok)reportTotals(weights,base);
+    const a=lookup[byId("candidate").value],b=lookup[byId("reference").value];
+    comparePair(a,b,base);milestone(a,b);turns(a,b);
+}
+function selectLoad(values){
+    counts.forEach((field,i)=>field.value=String(values[i]));refresh();
+}
+for(const job of jobs){
+    const label=element("label",job.name);
+    const field=element("input");
+    field.min="0";field.max="100";field.step="1";field.type="number";
+    field.setAttribute("aria-label",job.name+"的次数");
+    field.addEventListener("input",refresh);
+    label.append(field);byId("weights").append(label);counts.push(field);
+}
+for(const [label,selected] of presets){
+    const btn=element("button",label);
+    const values=jobs.map(j=>+selected.includes(j.id));
+    btn.type="button";
+    btn.addEventListener("click",()=>selectLoad(values));
+    buttons.push([btn,values]);byId("presets").append(btn);
+}
+for(const key of ["order","controls","start","candidate","reference","turnMode","milestone"])byId(key).addEventListener("change",refresh);
+for(const key of ["traceMode","traceTask","traceOrder"])byId(key).addEventListener("change",switches);
+const measurements=modes.flatMap(m=>Object.values(m.runs).flat());
+const low=measurements.reduce((n,r)=>n+r.low,0);
+const busy=measurements.reduce((n,r)=>n+r.busy,0);
+const medianBand=measurements.map(r=>r.mhz);
+const minimum=Math.min(...medianBand), maximum=Math.max(...medianBand);
+byId("population").textContent=format(results.services,0)+" 次独立启动，"+format(results.requests,0)+" 个请求，"+format(results.tokens,0)+" 个输出 token。高能耗模式，按工单交换运行顺序。系统热状态均正常。GPU 活跃率不低于 95% 的 "+format(busy,0)+" 个样本中，"+format(low,0)+" 个低于 1,500 MHz，最长连续 "+Math.max(...measurements.map(r=>r.longest))+" 个。各次忙时频率中位数为 "+(minimum===maximum?format(minimum,0):format(minimum,1)+"–"+format(maximum,1))+" MHz。";
+selectLoad(buttons[0][1]);
+switches();
+</script>
+</body>
+</html>
