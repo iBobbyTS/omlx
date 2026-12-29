@@ -5,6 +5,8 @@ import Observation
 @MainActor @Observable
 final class ModelLibrary {
     private struct Event: Decodable {
+        let native: Bool?
+        let external: Bool?
         let target: String?
         let draft: String?
         let progress: String?
@@ -21,8 +23,19 @@ final class ModelLibrary {
     private(set) var downloading = false
     private(set) var message = "正在检查目录"
     var ready: Bool { !arguments.isEmpty }
+    private(set) var native = false
+    private(set) var external = false
+    var complete: Bool { ready && native && external }
+
+    func notice(for profile: Profile) -> String? {
+        guard ready && !complete else { return nil }
+        if !native && !external { return "缺少 MTP，推理速度受到影响" }
+        if !native && profile == .memory { return "缺少原生 MTP，低内存模式使用普通解码" }
+        return native ? "缺少 DFlash2，可使用原生 MTP" : "缺少原生 MTP，可使用 DFlash2"
+    }
+
     var canDownload: Bool {
-        !ready && !checking && !downloading && (directory as NSString).expandingTildeInPath.hasPrefix("/")
+        !complete && !checking && !downloading && (directory as NSString).expandingTildeInPath.hasPrefix("/")
     }
 
     init(repository: URL, defaults: UserDefaults) {
@@ -62,7 +75,7 @@ final class ModelLibrary {
         if let job, job.isRunning { job.terminate() }
         checking = !download
         downloading = download
-        arguments = []
+        if !download { arguments = [] }
         message = download ? "正在连接 Hugging Face" : "正在检查目录"
         defer {
             if current == generation {
@@ -96,7 +109,9 @@ final class ModelLibrary {
             guard generation == current else { return }
             if let target = result?.target, let draft = result?.draft {
                 arguments = ["--model", target, "--draft", draft]
-                message = "模型文件完整"
+                native = result?.native == true
+                external = result?.external == true
+                message = complete ? "模型文件完整" : "主干可用"
             } else {
                 message = result?.error ?? "检查失败，请确认 Python 环境和网络连接。"
             }

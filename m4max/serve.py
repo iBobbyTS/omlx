@@ -13,6 +13,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from safetensors import safe_open
+
 HERE = Path(__file__).resolve().parent
 LOCAL = HERE.parent / ".m4max"
 CHECKPOINTS = json.loads((HERE / "checkpoints.json").read_text())
@@ -70,7 +72,61 @@ def verify_checkpoint(folder, spec, full):
             raise ValueError(f"Unexpected checkpoint file: {path}")
 
 
-def settings(models, memory, draft):
+def verify_target(folder, full=False):
+    """Return native head availability only after validating the backbone."""
+    spec = CHECKPOINTS["target"]
+    index = "model.safetensors.index.json"
+    if full or not (folder / index).is_file():
+        verify_checkpoint(folder, spec, full)
+        return True
+    raw = (folder / index).read_bytes()
+    if hashlib.sha256(raw).hexdigest() == spec["files"][index]:
+        verify_checkpoint(folder, spec, False)
+        return True
+
+    # Only the native tensors may be omitted from the pinned layout.
+    weights = json.loads(raw)["weight_map"]
+    if any(key.startswith("mtp.") for key in weights):
+        raise ValueError("Unexpected MTP checkpoint index")
+    for name, digest in spec["files"].items():
+        if name != index:
+            _verify_file(folder / name, digest)
+    if set(weights.values()) != set(spec["shards"]):
+        raise ValueError("Unexpected backbone shards")
+    for path in folder.iterdir():
+        if (
+            path.name not in spec["files"]
+            and path.name not in spec["shards"]
+            and (
+                path.suffix in {".py", ".safetensors", ".pt", ".bin"}
+                or path.name.endswith(".index.json")
+            )
+        ):
+            raise ValueError(f"Unexpected checkpoint file: {path}")
+    layout = {}
+    for name in spec["shards"]:
+        with safe_open(folder / name, framework="numpy") as shard:
+            for key in shard.keys():
+                if key.startswith("mtp."):
+                    continue
+                if weights.get(key) != name:
+                    raise ValueError("Invalid backbone index")
+                tensor = shard.get_slice(key)
+                layout[key] = [name, tensor.get_dtype(), tensor.get_shape()]
+    digest = hashlib.sha256(json.dumps(layout, sort_keys=True).encode()).hexdigest()
+    if len(weights) != len(layout) or digest != spec["backbone_layout"]:
+        raise ValueError("Incomplete backbone")
+    return False
+
+
+def available_head(mode, preferred, native, external):
+    """Keep the memory budget even when only the external head exists."""
+    if external and mode == "performance" and (preferred == "dflash2" or not native):
+        return "dflash2"
+    return "mtp" if native else "none"
+
+
+def settings(models, memory, draft, *, native=True):
     """Build the server and model presets without writing to the user's oMLX home."""
     cache = {
         "ane_compile_cache": True,
@@ -99,7 +155,7 @@ def settings(models, memory, draft):
         "dflash_enabled": draft is not None,
         "moe_expert_offload_enabled": memory,
         "mtp_adaptive_max_depth": 4 if memory else 7,
-        "mtp_enabled": draft is None,
+        "mtp_enabled": native and draft is None,
         "qwen35_ane_prefill_dual_ane": False,
         "qwen35_ane_prefill_enabled": not memory,
         "qwen35_ane_prefill_fused_down": True,
@@ -136,7 +192,7 @@ def _serve(state, target, draft, head, memory, port, *, drain_on_exit=False):
     models = state / "models"
     models.mkdir()
     (models / MODEL).symlink_to(target, target_is_directory=True)
-    server, model = settings(models, memory, draft)
+    server, model = settings(models, memory, draft, native=head == "mtp")
     (state / "settings.json").write_text(json.dumps(server))
     (state / "model_settings.json").write_text(json.dumps(model))
     os.environ.update(
@@ -163,7 +219,7 @@ def _serve(state, target, draft, head, memory, port, *, drain_on_exit=False):
     from omlx.patches import qwen4_speculation
     from omlx.scheduler import session_prefix_cache
 
-    if not memory:
+    if not memory and head != "none":
         qwen4_speculation.configure(head)
     sys.argv = [
         "omlx",
@@ -214,13 +270,23 @@ def main(argv=None):
         parser.error("Port must be between 1 and 65535")
     try:
         head, reason = select_head(args.mode, args.head)
-        print(f"{MODEL} · {args.mode} · {head} ({reason}) · PLE SSD", flush=True)
         target = args.model.expanduser().resolve()
-        verify_checkpoint(target, CHECKPOINTS["target"], args.verify_weights)
+        native = verify_target(target, args.verify_weights)
         draft = None
-        if head == "dflash2":
-            draft = args.draft.expanduser().resolve()
-            verify_checkpoint(draft, CHECKPOINTS["draft"], True)
+        if head == "dflash2" or (
+            not native and args.mode == "performance" and args.head == "auto"
+        ):
+            candidate = args.draft.expanduser().resolve()
+            try:
+                verify_checkpoint(candidate, CHECKPOINTS["draft"], True)
+                draft = candidate
+            except (OSError, ValueError):
+                if args.head != "auto":
+                    raise
+        if not native and args.head == "mtp":
+            raise ValueError("Missing native MTP")
+        head = available_head(args.mode, head, native, draft is not None)
+        print(f"{MODEL} · {args.mode} · {head} ({reason}) · PLE SSD", flush=True)
     except (OSError, ValueError) as exc:
         parser.error(f"{exc}. Check --model and --draft or select --head mtp.")
     if args.check:

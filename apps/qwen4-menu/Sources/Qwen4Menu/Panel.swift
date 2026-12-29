@@ -38,7 +38,7 @@ struct Panel: View {
                             profileButton(mode)
                         }
                     }
-                    .disabled(host.operation != nil || (host.running && host.snapshot == nil))
+                    .disabled(host.library.downloading || host.operation != nil || (host.running && host.snapshot == nil))
                     if let pending = host.pending {
                         HStack {
                             Text("请求结束后切换至" + pending.title)
@@ -148,7 +148,7 @@ struct Panel: View {
                 } label: {
                     Label(host.running ? "停止服务" : "启动服务", systemImage: host.running ? "stop.circle" : "play.circle")
                 }
-                .disabled(host.blocked || (!host.running && (!host.library.ready || port != String(host.service.port))))
+                .disabled(host.blocked || (!host.running && (host.library.downloading || !host.library.ready || port != String(host.service.port))))
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
                     .keyboardShortcut("q").help("停止服务并退出 Qwen4 Menu")
@@ -185,10 +185,10 @@ struct Panel: View {
                     ProgressView().controlSize(.small)
                     Button("取消") { library.cancel() }
                 } else {
-                    Button(library.ready ? "已下载" : "下载") {
+                    Button(library.complete ? "已下载" : "下载") {
                         Task { await library.inspect(download: true) }
                     }
-                    .disabled(!library.canDownload || host.running || host.operation != nil)
+                    .disabled(!library.canDownload || host.operation != nil || host.pending != nil)
                 }
             }
             HStack {
@@ -211,9 +211,17 @@ struct Panel: View {
                 .help("选择本地目录")
             }
             .disabled(host.running || host.operation != nil || library.downloading)
-            Text(host.running ? "停止服务后可更改目录" : library.message)
-                .foregroundStyle(.secondary).font(.caption)
-                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            if library.downloading || !library.ready {
+                Text(library.message).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            } else if let notice = library.notice(for: host.profile) {
+                Text(notice).font(.caption).foregroundStyle(.orange)
+                if library.message != "主干可用" {
+                    Text(library.message).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                }
+            } else {
+                Text(host.running ? "停止服务后可更改目录" : library.message)
+                    .foregroundStyle(.secondary).font(.caption)
+            }
         }
     }
 

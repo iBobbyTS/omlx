@@ -3,9 +3,17 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
-from .serve import CHECKPOINTS, DRAFT, MODEL, _verify_file, verify_checkpoint
+from .serve import (
+    CHECKPOINTS,
+    DRAFT,
+    MODEL,
+    _verify_file,
+    verify_checkpoint,
+    verify_target,
+)
 
 
 def folders(root):
@@ -57,27 +65,57 @@ def install(folder, spec):
         source.rename(path)
 
 
+def inventory(root, download=False):
+    """Report a usable backbone independently from optional acceleration."""
+    target, draft = folders(root)
+    spec = CHECKPOINTS["target"]
+    repaired = target / ".qwen4-complete"
+    if (repaired / "model.safetensors.index.json").exists():
+        try:
+            verify_checkpoint(repaired, spec, False)
+            target = repaired
+        except (ValueError, OSError):
+            if download:
+                install(repaired, spec)
+                target = repaired
+    if download:
+        try:
+            native = verify_target(target)
+        except (FileNotFoundError, ValueError):
+            native = True
+        if not native:
+            # Keep the original installation intact and reuse matching shards.
+            repaired.mkdir(exist_ok=True)
+            for name, record in spec["shards"].items():
+                source = target / name
+                dest = repaired / name
+                if dest.exists() or source.stat().st_size != record["bytes"]:
+                    continue
+                _verify_file(source, record["sha256"])
+                os.link(source.resolve(), dest)
+            target = repaired
+        install(target, spec)
+        install(draft, CHECKPOINTS["draft"])
+    if not target.is_dir():
+        raise FileNotFoundError(target)
+    native = verify_target(target)
+    try:
+        verify_checkpoint(draft, CHECKPOINTS["draft"], False)
+        external = True
+    except (ValueError, OSError):
+        if download:
+            raise
+        external = False
+    return dict(target=str(target), draft=str(draft), native=native, external=external)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--download", action="store_true")
     args = parser.parse_args()
     try:
-        target, draft = folders(args.directory.expanduser())
-        for key, folder in (("target", target), ("draft", draft)):
-            spec = CHECKPOINTS[key]
-            if args.download:
-                install(folder, spec)
-            if not folder.is_dir():
-                raise FileNotFoundError(folder)
-            verify_checkpoint(folder, spec, False)
-            if key == "target":
-                index = json.loads(
-                    (folder / "model.safetensors.index.json").read_text()
-                )
-                if not any(k.startswith("mtp.") for k in index["weight_map"]):
-                    raise ValueError("主干缺少原生 MTP 权重")
-        print(json.dumps({"target": str(target), "draft": str(draft)}))
+        print(json.dumps(inventory(args.directory.expanduser(), args.download)))
     except FileNotFoundError as error:
         detail = str(error) if args.download else "模型文件不完整，点击下载补齐"
         print(json.dumps({"error": detail}))

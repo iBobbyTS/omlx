@@ -45,7 +45,8 @@
         "bytes": 4831851600,
         "sha256": "29afb6d6f9b8b9bef04a12fd10824026c6adbbc14014b224c8fe2f6365de112d"
       }
-    }
+    },
+    "backbone_layout": "5e02fe87eeb3981bfd2cf0ac7b56b0a85f9b1d2bd1d60feb76acbe7bf8834c00"
   },
   "draft": {
     "model": "incoai/Qwen4-35B-A3B-DFlash2",

@@ -152,3 +152,33 @@ def test_model_library_downloads_only_missing_pinned_files(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="SHA-256"):
         models.install(folder, spec)
     assert path.read_bytes() == b"other"
+
+
+@pytest.mark.parametrize(
+    ("mode", "preferred", "native", "external", "expected"),
+    [
+        ("performance", "mtp", False, True, "dflash2"),
+        ("performance", "dflash2", True, False, "mtp"),
+        ("performance", "dflash2", False, False, "none"),
+        ("memory", "mtp", False, True, "none"),
+        ("memory", "mtp", True, True, "mtp"),
+    ],
+)
+def test_available_head(mode, preferred, native, external, expected):
+    assert serve.available_head(mode, preferred, native, external) == expected
+
+
+def test_no_draft_keeps_backbone_and_ple(tmp_path):
+    _, config = serve.settings(tmp_path, False, None, native=False)
+    options = config["models"][serve.MODEL]
+    assert not options["mtp_enabled"] and not options["dflash_enabled"]
+    assert options["qwen4_ple_ssd_offload"]
+
+
+def test_missing_external_draft_does_not_block_start(tmp_path, monkeypatch):
+    target, draft = models.folders(tmp_path)
+    target.mkdir()
+    monkeypatch.setattr(models, "verify_target", lambda path: True)
+    assert models.inventory(tmp_path) == {
+        "target": str(target), "draft": str(draft), "native": True, "external": False
+    }
