@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Startup policy and isolation for the M4 Max distribution."""
+
+import hashlib
+import subprocess
+import sys
+from unittest.mock import Mock
+
+import pytest
+
+from m4max import serve
+from omlx import cli
+from omlx.patches import qwen4_speculation
+
+
+@pytest.mark.parametrize(
+    ("report", "choice"),
+    [
+        ("Currently in use:\n powermode   1\n", "mtp"),
+        ("powermode 2", "dflash2"),
+        ("powermode 0", "mtp"),
+        ("lowpowermode 1", "mtp"),
+        ("powermode 1\npowermode 2", "mtp"),
+        ("powermode 20", "mtp"),
+    ],
+)
+def test_power_selects_one_head(report, choice, monkeypatch):
+    read = Mock(return_value=report)
+    monkeypatch.setattr(subprocess, "check_output", read)
+    assert serve.select_head("performance", "auto")[0] == choice
+    read.assert_called_once_with(["/usr/bin/pmset", "-g"], text=True, timeout=5)
+
+
+def test_no_power_information_uses_checkpoint_head(monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", Mock(side_effect=OSError))
+    assert serve.select_head("performance", "auto") == ("mtp", "pmset unavailable")
+
+
+def test_manual_and_memory_selection_do_not_depend_on_pmset(monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", Mock(side_effect=AssertionError))
+    for head in ("mtp", "dflash2"):
+        assert serve.select_head("performance", head)[0] == head
+    assert serve.select_head("memory", "auto")[0] == "mtp"
+    with pytest.raises(ValueError, match="native MTP"):
+        serve.select_head("memory", "dflash2")
+
+
+def test_memory_profile_keeps_the_native_expert_offload_path(tmp_path):
+    server, config = serve.settings(tmp_path, True, None)
+    model = config["models"][serve.MODEL]
+    assert server["cache"]["hot_cache_max_size"] == "256MB"
+    assert server["cache"]["ssd_cache_max_size"] == "3GB"
+    assert not server["cache"]["hot_cache_write_through"]
+    assert model["mtp_enabled"] and model["mtp_adaptive_max_depth"] == 4
+    assert model["moe_expert_offload_enabled"]
+    assert model["moe_expert_offload_resident_fraction"] == 0.03125
+    assert model["qwen4_ple_ssd_offload"] and not model["qwen35_ane_prefill_enabled"]
+
+
+def test_external_head_only_quantizes_the_draft(tmp_path):
+    draft = tmp_path / "draft"
+    server, config = serve.settings(tmp_path, False, draft)
+    model = config["models"][serve.MODEL]
+    assert server["server"] == {"host": "127.0.0.1", "cors_origins": []}
+    assert server["cache"]["hot_cache_only"]
+    assert server["cache"]["hot_cache_max_size"] == "3GB"
+    assert model["dflash_enabled"] and not model["mtp_enabled"]
+    assert model["dflash_draft_model"] == str(draft)
+    assert model["dflash_draft_quant_enabled"]
+    assert model["dflash_draft_quant_weight_bits"] == 4
+    assert model["dflash_draft_quant_group_size"] == 64
+    assert model["qwen4_ple_ssd_offload"] and model["qwen35_ane_prefill_enabled"]
+
+
+def test_check_rejects_changed_model_code_and_truncated_shards(tmp_path):
+    code = tmp_path / "processor.py"
+    code.write_bytes(b"pinned")
+    shard = tmp_path / "model.safetensors"
+    shard.write_bytes(b"data")
+    spec = {
+        "files": {code.name: hashlib.sha256(code.read_bytes()).hexdigest()},
+        "shards": {
+            shard.name: {"bytes": 4, "sha256": hashlib.sha256(b"data").hexdigest()}
+        },
+    }
+    serve.verify_checkpoint(tmp_path, spec, True)
+    shard.write_bytes(b"test")
+    with pytest.raises(ValueError, match="model.safetensors"):
+        serve.verify_checkpoint(tmp_path, spec, True)
+    shard.write_bytes(b"")
+    with pytest.raises(ValueError, match="shard size"):
+        serve.verify_checkpoint(tmp_path, spec, False)
+    code.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="processor.py"):
+        serve.verify_checkpoint(tmp_path, spec, False)
+
+
+def test_service_discovers_only_the_selected_checkpoint(tmp_path, monkeypatch):
+    target = tmp_path / "snapshot"
+    target.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(sys, "argv", [])
+    monkeypatch.setattr(serve.os, "environ", serve.os.environ.copy())
+    monkeypatch.setattr(qwen4_speculation, "source", "")
+
+    def start():
+        assert "--no-hf-cache" in sys.argv
+        assert sys.argv[sys.argv.index("--host") + 1] == "127.0.0.1"
+        assert sys.argv[sys.argv.index("--model-dir") + 1] == str(state / "models")
+        assert (state / "models" / serve.MODEL).resolve() == target
+        assert qwen4_speculation.source == "mtp"
+
+    monkeypatch.setattr(cli, "main", start)
+    serve._serve(state, target, None, "mtp", False, 8000)
