@@ -2169,7 +2169,8 @@ def _specprefill_kwargs(
     if sm is None or not getattr(engine, "specprefill_draft_path", None):
         return {}
     runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
-    settings = runtime[1] if runtime else sm.get_settings(resolved_model)
+    settings = runtime[1] if runtime else sm.startup_settings(resolved_model)
+    settings = settings or sm.get_settings(resolved_model)
     return {
         "specprefill": specprefill_draft(settings) == engine.specprefill_draft_path,
         "specprefill_keep_pct": settings.specprefill_keep_pct or DEFAULT_KEEP_RATE,
@@ -2545,6 +2546,7 @@ def init_server(
     scheduler_config=None,
     api_key: str | None = None,
     global_settings: object | None = None,
+    model_profiles: list[str] | None = None,
 ):
     """
     Initialize server with model directories for multi-model serving.
@@ -2554,6 +2556,7 @@ def init_server(
         scheduler_config: Scheduler config for BatchedEngine
         api_key: API key for authentication (optional)
         global_settings: GlobalSettings instance (optional)
+        model_profiles: Process-local MODEL=PROFILE selections for physical models.
 
     Note:
         - Pinned models and default model are managed via admin page (model_settings.json)
@@ -2750,6 +2753,10 @@ def init_server(
 
     # Set default model (from settings file, fallback to first model)
     available_models = _server_state.engine_pool.get_model_ids()
+    if model_profiles:
+        _server_state.settings_manager.select_startup_profiles(
+            model_profiles, available_models
+        )
     if available_models:
         if settings_default:
             if settings_default in available_models:

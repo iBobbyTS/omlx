@@ -1940,6 +1940,16 @@ def test_specprefill_values_follow_the_requested_model(
             sent["specprefill_threshold"],
         ) == expected
 
+    manager.select_startup_profiles(["test-model=fast"], ["test-model"])
+    response = client.post(path, json={"model": "test-model", **body})
+    assert response.status_code == 200, response.text
+    sent = engine.chat.call_args.kwargs
+    assert (
+        sent["specprefill"],
+        sent["specprefill_keep_pct"],
+        sent["specprefill_threshold"],
+    ) == (True, 0.4, 4096)
+
 
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
