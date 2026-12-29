@@ -236,16 +236,19 @@ class DraftDepthController:
         costs = table.costs
         shallower = list(range(self.cur - 1, 0, -1))
         candidates = shallower + [d for d in self._plausible() if d > self.cur or not d]
-        stale = [
-            d
-            for d in candidates
-            if table.samples.get(d, 0) < self.MIN_SAMPLES
-            or self.stats.clock_ms - table.measured_at.get(d, -math.inf) > self.STALE_MS
-            or (d < self.cur and costs.get(d, 0.0) > costs.get(self.cur, math.inf))
-        ]
-        if not stale:
-            return []
-        d = stale[0]
+        # A cheaper deep kernel can keep a shallow depth inverted even
+        # after a fresh measurement. Give overdue probes their turn first.
+        inverted = None
+        for d in candidates:
+            age = self.stats.clock_ms - table.measured_at.get(d, -math.inf)
+            if table.samples[d] < self.MIN_SAMPLES or age > self.STALE_MS:
+                break
+            if inverted is None and d < self.cur and costs[d] > costs[self.cur]:
+                inverted = d
+        else:
+            if inverted is None:
+                return []
+            d = inverted
         return [d] * (3 if d > self._last_used + 1 else 2)
 
     def _plausible(self) -> list:
