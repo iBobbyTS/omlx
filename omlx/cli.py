@@ -191,7 +191,7 @@ def _is_local_address(host: str) -> bool:
     return True
 
 
-def serve_command(args):
+def serve_command(args, *, drain_on_exit: bool = False):
     """Start the OpenAI-compatible multi-model server."""
     import logging
     import os
@@ -375,7 +375,7 @@ def serve_command(args):
         port=settings.server.port,
         log_level=uvicorn_level,
         access_log=show_access_log,
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        timeout_graceful_shutdown=None if drain_on_exit else GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     # Bind a socket per host so an occupied port fails fast before model preload.
     # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
@@ -1159,7 +1159,7 @@ def cluster_command(args) -> int:
     return 2
 
 
-def main():
+def main(*, drain_on_exit: bool = False):
     parser = argparse.ArgumentParser(
         description="omlx: Production-ready LLM server for Apple Silicon",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1677,7 +1677,7 @@ Example directory structure:
                     "--memory-guard off cannot be combined with "
                     "--memory-guard-gb (a custom ceiling needs the guard on)"
                 )
-            serve_command(args)
+            serve_command(args, drain_on_exit=drain_on_exit)
         elif args.command in {"start", "stop", "restart"}:
             sys.exit(lifecycle_command(args))
         elif args.command == "diagnose":

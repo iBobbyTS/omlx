@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from m4max import serve
+from m4max import models, serve
 from omlx import cli
 from omlx.patches import qwen4_speculation
 
@@ -104,7 +104,8 @@ def test_service_discovers_only_the_selected_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(serve.os, "environ", serve.os.environ.copy())
     monkeypatch.setattr(qwen4_speculation, "source", "")
 
-    def start():
+    def start(*, drain_on_exit):
+        assert drain_on_exit is True
         assert "--no-hf-cache" in sys.argv
         assert sys.argv[sys.argv.index("--host") + 1] == "127.0.0.1"
         assert sys.argv[sys.argv.index("--model-dir") + 1] == str(state / "models")
@@ -112,4 +113,42 @@ def test_service_discovers_only_the_selected_checkpoint(tmp_path, monkeypatch):
         assert qwen4_speculation.source == "mtp"
 
     monkeypatch.setattr(cli, "main", start)
-    serve._serve(state, target, None, "mtp", False, 8000)
+    serve._serve(state, target, None, "mtp", False, 8000, drain_on_exit=True)
+
+
+def test_model_library_downloads_only_missing_pinned_files(tmp_path, monkeypatch):
+
+    folder, draft = models.folders(tmp_path)
+    assert draft == tmp_path / serve.DRAFT
+    assert folder == tmp_path / serve.MODEL
+    with pytest.raises(ValueError, match="上级目录"):
+        models.folders(folder)
+    shard = b"weights"
+    spec = {
+        "model": "example/test",
+        "revision": "fixed",
+        "files": {"model.safetensors": hashlib.sha256(shard).hexdigest()},
+    }
+
+    def download(repo, filename, *, revision, local_dir, endpoint, token):
+        assert (repo, revision, endpoint, token) == (
+            "example/test",
+            "fixed",
+            "https://huggingface.co",
+            False,
+        )
+        local_dir.mkdir()
+        dest = local_dir / filename
+        dest.write_bytes(shard)
+        return dest
+
+    fetch = Mock(side_effect=download)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fetch)
+    models.install(folder, spec)
+    models.install(folder, spec)
+    assert fetch.call_count == 1
+    path = folder / "model.safetensors"
+    path.write_bytes(b"other")
+    with pytest.raises(ValueError, match="SHA-256"):
+        models.install(folder, spec)
+    assert path.read_bytes() == b"other"

@@ -132,7 +132,7 @@ def settings(models, memory, draft):
     return server, {"version": 3, "models": {MODEL: options}}
 
 
-def _serve(state, target, draft, head, memory, port):
+def _serve(state, target, draft, head, memory, port, *, drain_on_exit=False):
     models = state / "models"
     models.mkdir()
     (models / MODEL).symlink_to(target, target_is_directory=True)
@@ -185,7 +185,7 @@ def _serve(state, target, draft, head, memory, port):
     ]
     print(f"http://127.0.0.1:{port}/v1  ·  Ctrl+C to stop", flush=True)
     with session_prefix_cache(state / "cache") if memory else nullcontext():
-        return serve()
+        return serve(drain_on_exit=drain_on_exit)
 
 
 def main(argv=None):
@@ -203,6 +203,11 @@ def main(argv=None):
     )
     parser.add_argument(
         "--verify-weights", action="store_true", help="Hash all target shards"
+    )
+    parser.add_argument(
+        "--drain-on-exit",
+        action="store_true",
+        help="Let in-flight requests finish on shutdown",
     )
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
@@ -228,7 +233,13 @@ def main(argv=None):
             parser.error("Another M4 Max service is running. Stop it before switching.")
         with TemporaryDirectory(prefix="session-", dir=LOCAL) as folder:
             return _serve(
-                Path(folder), target, draft, head, args.mode == "memory", args.port
+                Path(folder),
+                target,
+                draft,
+                head,
+                args.mode == "memory",
+                args.port,
+                drain_on_exit=args.drain_on_exit,
             )
 
 

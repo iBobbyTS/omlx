@@ -1413,8 +1413,9 @@ class TestServeCommandFunctions:
         assert not _is_local_address("192.0.2.1")
 
     @pytest.mark.parametrize("headless", [False, True])
+    @pytest.mark.parametrize("drain, timeout", [(False, 5), (True, None)])
     def test_serve_hands_prebound_socket_to_uvicorn(
-        self, tmp_path, monkeypatch, headless
+        self, tmp_path, monkeypatch, headless, drain, timeout
     ):
         """Successful serve startup should pass the pre-bound socket into uvicorn."""
         import os
@@ -1477,11 +1478,11 @@ class TestServeCommandFunctions:
         monkeypatch.setattr("uvicorn.Config.bind_socket", tracking_bind_socket)
         monkeypatch.setattr("uvicorn.Server.run", fake_run)
 
-        serve_command(args)
+        serve_command(args, drain_on_exit=drain)
 
         fake_server.init_server.assert_called_once()
         assert events == ["bind", "init", "1" if headless else None, "run"]
-        assert captured["shutdown"] == 5
+        assert captured["shutdown"] == timeout
         assert captured["socket_count"] == 1
         assert captured["socket_name"][0] == host
         assert captured["socket_name"][1] > 0
